@@ -3,4 +3,5 @@ Package {
     version: "0.1.0"
     caps: []
     test_caps: [.Env, .Fs]
+    deps: [Dep { name: "cache", source: .Blood }]
 }

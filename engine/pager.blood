@@ -1,0 +1,298 @@
+/// The database file as numbered pages, changed only by transactions that survive power loss.
+///
+/// The file is 4096-byte pages, numbered from 1. Page 1 is the pager's header, and the rest belong
+/// to callers. Integers are little-endian.
+///
+/// | Bytes  | Field in page 1                              |
+/// |--------|----------------------------------------------|
+/// | 0..16  | magic, which also names the format version   |
+/// | 16..20 | page count, this page included               |
+/// | 20..24 | first free page, or 0 for none               |
+/// | 24..   | zeros                                        |
+///
+/// A free page starts with the number of the next free page, or 0 on the last.
+///
+/// A commit never touches this file. It appends the changed pages to the log at `path` + `-wal`,
+/// and is durable once the log is synced (see [[engine.wal]]). A checkpoint copies those pages here,
+/// syncs, and only then empties the log. At every moment, then, the log holds each committed page
+/// that this file might lack, and opening needs only to replay it:
+///
+/// | Power fails                       | Recovery finds                                          |
+/// |-----------------------------------|---------------------------------------------------------|
+/// | before a commit's sync            | a log that ends at the previous commit                  |
+/// | after a commit's sync             | the commit in the log                                   |
+/// | during a checkpoint               | a half-written file, and all its pages still in the log |
+/// | before the log's cut is durable   | the same pages in both places                           |
+///
+/// Creating a database is a commit too, so a new file stays empty until its first checkpoint.
+namespace engine.pager
+
+/// The size of every page in bytes.
+pub const PAGE_SIZE: u64 = 4096
+
+/// Bump the number when any layout above changes.
+priv const MAGIC: [u8; 16] = b"bloodgame db 001"
+priv const HEADER_PAGE: u32 = 1
+
+/// A page's number. Page 1 is the pager's own, so callers' pages start at 2.
+@derive(Copy, Eq, Show)
+pub struct PageId { pub n: u32 }
+
+/// Why a pager call failed.
+@derive(Show)
+pub enum PagerError {
+    /// `path` holds something other than a database.
+    NotADatabase { path: str }
+    /// The database is damaged at `page`, or something in it points at `page` wrongly.
+    Corrupt { page: u32, what: str }
+    /// The disk refused.
+    Disk(engine.disk.DiskError)
+    /// The call needs an open transaction.
+    NoTransaction
+    /// `begin` was called with a transaction already open.
+    InTransaction
+    /// `Options.cache_pages` is 0 or absurdly large.
+    InvalidOptions
+}
+
+/// How a pager trades memory and log size for speed.
+@derive(Copy)
+pub struct Options {
+    /// Unchanged pages kept in memory, at least 1. An open transaction also holds every page it has
+    /// changed, however many.
+    pub cache_pages: u64 = 256
+    /// How many frames the log may hold before the next commit runs a checkpoint first.
+    pub checkpoint_frames: u64 = 1000
+}
+
+@derive(Copy, Eq)
+priv struct Header { priv page_count: u32, priv free_head: u32 }
+
+/// An open database file.
+pub struct Pager {
+    priv file: engine.disk.File
+    priv log: engine.wal.Wal
+    priv checkpoint_frames: u64
+    /// As the last commit left it.
+    priv committed: Header
+    /// As the open transaction has it, otherwise equal to `committed`.
+    priv header: Header
+    priv in_transaction: bool = false
+    /// Every page the open transaction has changed. They reach the log only at commit, so rolling
+    /// back is forgetting them.
+    priv dirty: Map<u32, std.bytes.Bytes>
+    /// Committed pages, never one that is also in `dirty`.
+    priv clean: cache.Lru<u32, std.bytes.Bytes>
+}
+
+/// Opens or creates the database at `path`, and recovers it from its log. A file that is not a
+/// database is refused and left as it was, along with any log beside it.
+pub fn Pager.open(path: str, options: Options) -> Pager needs { engine.disk.Disk } fails { PagerError } {
+    let clean = cache.Lru.new<u32, std.bytes.Bytes>(options.cache_pages) catch { _ => fail .InvalidOptions }
+    let file = engine.disk.Disk.open(path, true) catch { e => fail .Disk(e) }
+    errdefer engine.disk.Disk.close(file)
+    let log = engine.wal.Wal.open("$path-wal") catch { e => fail .Disk(e) }
+    let header = Header { page_count: 1, free_head: 0 }
+    let p = Pager {
+        file
+        log: move log
+        checkpoint_frames: options.checkpoint_frames
+        committed: header
+        header
+        dirty: Map.new()
+        clean: move clean
+    }
+    errdefer p.log.close()
+    p.recover(path)?
+    p
+}
+
+/// Checks the header, then drops the log's torn tail. Starts a new database if nothing is there.
+priv fn Pager.recover(mut p: Pager, path: str) needs { engine.disk.Disk } fails { PagerError } {
+    let size = engine.disk.Disk.size(p.file) catch { e => fail .Disk(e) }
+    let is_new = size == 0 && p.log.is_empty()
+    if !is_new {
+        if size < PAGE_SIZE && !p.log.contains(HEADER_PAGE) { fail .NotADatabase(path.clone()) }
+        p.header = decode_header(p.fetch(HEADER_PAGE)?, path)?
+        // A checkpoint cut short can leave the file short too, but only of pages the log still has.
+        for n in size / PAGE_SIZE + 1..=p.header.page_count.to_u64() {
+            if !p.log.contains(n.to_u32()) { fail .Corrupt { page: n.to_u32(), what: "past the end of the file" } }
+        }
+        p.committed = p.header
+    }
+    try {
+        p.log.discard_tail()?
+        if is_new {
+            p.log.append(HEADER_PAGE, encode_header(p.header), true)?
+            p.log.sync()?
+        }
+    } catch { e => fail .Disk(e) }
+}
+
+/// Checkpoints and closes both files. An open transaction is rolled back. If the checkpoint fails,
+/// the files still close and the log keeps every commit for the next `open`.
+pub fn Pager.close(move p: Pager) needs { engine.disk.Disk } fails { PagerError } {
+    defer engine.disk.Disk.close(p.file)
+    defer p.log.close()
+    p.checkpoint()?
+}
+
+/// Starts a transaction. They do not nest.
+pub fn Pager.begin(mut p: Pager) fails { PagerError } {
+    if p.in_transaction { fail .InTransaction }
+    p.in_transaction = true
+}
+
+/// Whether a transaction is open.
+pub fn Pager.in_transaction(p: Pager) -> bool { p.in_transaction }
+
+/// Makes the transaction's changes durable, all or none, and ends it. On failure they are taken back
+/// out of the log, and the transaction stays open to be retried or rolled back. If the disk refuses
+/// that too, the next `open` may find them committed.
+pub fn Pager.commit(mut p: Pager) needs { engine.disk.Disk } fails { PagerError } {
+    if !p.in_transaction { fail .NoTransaction }
+    // Run after the append, a failed checkpoint would report a durable commit as failed.
+    if p.log.len() >= p.checkpoint_frames { p.checkpoint()? }
+    p.log_changes() catch { e => {
+        // Left in the log, a commit whose sync failed would turn up at the next `open`.
+        p.log.discard_tail() catch { worse => fail .Disk(worse) }
+        fail .Disk(e)
+    } }
+    for (page, bytes) in move std.mem.take(mut p.dirty).into_entries() { let _ = p.clean.put(page, move bytes) }
+    p.committed = p.header
+    p.in_transaction = false
+}
+
+/// Logs every changed page and syncs.
+priv fn Pager.log_changes(mut p: Pager) needs { engine.disk.Disk } fails { engine.disk.DiskError } {
+    let header_changed = p.header != p.committed
+    let pages = p.dirty.keys_view()
+    let images = p.dirty.values_view()
+    for i in 0..pages.len() { p.log.append(pages[i], images[i], !header_changed && i + 1 == pages.len())? }
+    if header_changed { p.log.append(HEADER_PAGE, encode_header(p.header), true)? }
+    p.log.sync()?
+}
+
+/// Forgets the transaction's changes and ends it.
+pub fn Pager.rollback(mut p: Pager) fails { PagerError } {
+    if !p.in_transaction { fail .NoTransaction }
+    p.dirty.clear()
+    p.header = p.committed
+    p.in_transaction = false
+}
+
+/// How many pages the database has, free ones and the header included.
+pub fn Pager.page_count(p: Pager) -> u32 { p.header.page_count }
+
+/// Lends the content of page `id` until the next call that takes the pager as `mut`.
+pub fn Pager.read(mut p: Pager, id: PageId) -> [u8] needs { engine.disk.Disk } fails { PagerError } {
+    p.check(id.n)?
+    if p.dirty.get_view(id.n) is .Some(bytes) { return bytes.view_of() }
+    loop {
+        if p.clean.promote(id.n) && p.clean.peek_view(id.n) is .Some(bytes) { return bytes.view_of() }
+        let bytes = p.fetch(id.n)?
+        let _ = p.clean.put(id.n, move bytes)
+    }
+}
+
+/// Lends the content of page `id` for writing, until the next call that takes the pager as `mut`.
+/// Needs an open transaction.
+pub fn Pager.write(mut p: Pager, id: PageId) -> [u8] needs { engine.disk.Disk } fails { PagerError } {
+    if !p.in_transaction { fail .NoTransaction }
+    p.check(id.n)?
+    let at = match p.dirty.index_of_opt(id.n) {
+        .Some(at) => at
+        .None => {
+            let bytes = p.clean.remove(id.n) ?? p.fetch(id.n)?
+            p.dirty.put(id.n, move bytes)
+        }
+    }
+    let images = p.dirty.values_view_mut()
+    images[at].slice_mut(0, PAGE_SIZE)
+}
+
+/// Adds a page of zeros to the open transaction, reusing the page freed last if there is one.
+pub fn Pager.allocate(mut p: Pager) -> PageId needs { engine.disk.Disk } fails { PagerError } {
+    if !p.in_transaction { fail .NoTransaction }
+    let id = PageId { n: p.header.free_head }
+    if id.n == 0 {
+        p.header.page_count += 1
+        id.n = p.header.page_count
+    } else {
+        let next = std.bytes.load_u32_le(p.read(id)?, 0)
+        if next != 0 { p.check(next)? }
+        p.header.free_head = next
+    }
+    p.replace(id.n, std.bytes.Bytes.zeroed(PAGE_SIZE))
+    id
+}
+
+/// Gives page `id` back for `allocate` to reuse. Nothing may point at it any more. Needs an open
+/// transaction.
+pub fn Pager.free(mut p: Pager, id: PageId) fails { PagerError } {
+    if !p.in_transaction { fail .NoTransaction }
+    p.check(id.n)?
+    let bytes = std.bytes.Bytes.zeroed(PAGE_SIZE)
+    bytes.put_u32_le(0, p.header.free_head)
+    p.replace(id.n, move bytes)
+    p.header.free_head = id.n
+}
+
+/// Copies every committed page from the log into the database file, then empties the log. An open
+/// transaction is unaffected.
+pub fn Pager.checkpoint(mut p: Pager) needs { engine.disk.Disk } fails { PagerError } {
+    if p.log.is_empty() { return }
+    for page in p.log.pages() {
+        let bytes = p.fetch(page)?
+        engine.disk.Disk.write_at(p.file, offset(page), bytes) catch { e => fail .Disk(e) }
+    }
+    try {
+        engine.disk.Disk.sync(p.file)?
+        p.log.reset()?
+    } catch { e => fail .Disk(e) }
+}
+
+/// Refuses a page number that callers cannot own. Only damage leads to one.
+priv fn Pager.check(p: Pager, page: u32) fails { PagerError } {
+    if page <= HEADER_PAGE || page > p.header.page_count { fail .Corrupt { page, what: "no such page" } }
+}
+
+/// Reads the committed image of `page` from the log, or from the file if the log has none.
+priv fn Pager.fetch(p: Pager, page: u32) -> std.bytes.Bytes needs { engine.disk.Disk } fails { PagerError } {
+    let bytes = std.bytes.Bytes.with_capacity(PAGE_SIZE)
+    try {
+        if !p.log.read(page, mut bytes)? {
+            let _ = engine.disk.Disk.read_at(p.file, offset(page), PAGE_SIZE, mut bytes)?
+        }
+    } catch { e => fail .Disk(e) }
+    if bytes.len() < PAGE_SIZE { fail .Corrupt { page, what: "cut short" } }
+    bytes
+}
+
+/// Makes `bytes` the open transaction's content of `page`, whatever it held.
+priv fn Pager.replace(mut p: Pager, page: u32, move bytes: std.bytes.Bytes) {
+    let _ = p.clean.remove(page)
+    p.dirty.insert(page, move bytes)
+}
+
+/// Where `page` starts in the database file.
+priv fn offset(page: u32) -> u64 { (page.to_u64() - 1) * PAGE_SIZE }
+
+priv fn encode_header(h: Header) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.with_capacity(PAGE_SIZE)
+    bytes.push_bytes(MAGIC)
+    bytes.push_u32_le(h.page_count)
+    bytes.push_u32_le(h.free_head)
+    bytes.resize(PAGE_SIZE, 0)
+    bytes
+}
+
+/// Reads the header of the database at `path` from its first page.
+priv fn decode_header(data: [u8], path: str) -> Header fails { PagerError } {
+    if !data.starts_with(MAGIC) { fail .NotADatabase(path.clone()) }
+    let h = Header { page_count: std.bytes.load_u32_le(data, 16), free_head: std.bytes.load_u32_le(data, 20) }
+    if h.page_count == 0 || h.free_head == HEADER_PAGE || h.free_head > h.page_count {
+        fail .Corrupt { page: HEADER_PAGE, what: "impossible header" }
+    }
+    h
+}

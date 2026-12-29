@@ -1,0 +1,426 @@
+namespace engine.pager
+
+/// Fills page `id` with `byte`.
+priv fn fill(mut p: Pager, id: PageId, byte: u8) needs { engine.disk.Disk } fails { PagerError } {
+    let bytes = p.write(id)?
+    std.slice.fill(mut bytes, byte)
+}
+
+/// Whether page `id` holds only `byte`.
+priv fn is_filled(mut p: Pager, id: PageId, byte: u8) -> bool needs { engine.disk.Disk } fails { PagerError } {
+    p.read(id)? == Vec.filled(PAGE_SIZE, byte)
+}
+
+/// Commits `count` new pages, each filled with `byte`, and returns them.
+priv fn commit_pages(mut p: Pager, count: u64, byte: u8) -> Vec<PageId> needs { engine.disk.Disk } fails { PagerError } {
+    p.begin()?
+    let ids = []
+    for _ in 0..count {
+        let id = p.allocate()?
+        fill(mut p, id, byte)?
+        ids.push(id)
+    }
+    p.commit()?
+    ids
+}
+
+/// Commits two pages of 1s to a new database, then overwrites both with 2s and adds a third page.
+/// Returns the log length after each commit, in bytes.
+priv fn commit_twice(path: str) -> (u64, u64) needs { engine.disk.Disk } fails { PagerError } {
+    let p = Pager.open(path, Options {})?
+    let ids = commit_pages(mut p, 2, 1)?
+    let first = p.log.len() * engine.wal.FRAME_SIZE
+    p.begin()?
+    for id in ids { fill(mut p, id, 2)? }
+    let _ = p.allocate()?
+    p.commit()?
+    (first, p.log.len() * engine.wal.FRAME_SIZE)
+}
+
+/// Whether `path` reopens to exactly the first commit of `commit_twice`, and still takes commits
+/// that last.
+priv fn recovers_first_commit(path: str) -> bool needs { engine.disk.Disk, engine.disk.MemoryControl } fails { PagerError } {
+    let p = Pager.open(path, Options {})?
+    let first = p.page_count() == 3 && is_filled(mut p, PageId { n: 2 }, 1)? && is_filled(mut p, PageId { n: 3 }, 1)?
+    let added = commit_pages(mut p, 1, 9)?
+    engine.disk.MemoryControl.crash()
+    let again = Pager.open(path, Options {})?
+    first && is_filled(mut again, PageId { n: 2 }, 1)? && is_filled(mut again, added[0], 9)?
+}
+
+/// Replaces what is in the file at `path`.
+priv fn overwrite(path: str, data: [u8]) needs { engine.disk.Disk } fails { engine.disk.DiskError } {
+    let file = engine.disk.Disk.open(path, true)?
+    engine.disk.Disk.truncate(file, 0)?
+    engine.disk.Disk.write_at(file, 0, data)?
+    engine.disk.Disk.close(file)
+}
+
+test "new file has one page and round-trips a write" {
+    provide { engine.disk.Disk.Memory } {
+        let p = Pager.open("a.db", Options {})?
+        assert p.page_count() == 1
+        p.begin()?
+        assert p.in_transaction()
+        let id = p.allocate()?
+        assert id == PageId { n: 2 }
+        assert is_filled(mut p, id, 0)?
+        fill(mut p, id, 7)?
+        assert is_filled(mut p, id, 7)?
+        p.commit()?
+        assert !p.in_transaction()
+        p.close()?
+        let again = Pager.open("a.db", Options {})?
+        assert again.page_count() == 2
+        assert is_filled(mut again, id, 7)?
+    }
+}
+
+test "committed data survives crash" {
+    provide { engine.disk.Disk.Memory } {
+        let p = Pager.open("a.db", Options {})?
+        let ids = commit_pages(mut p, 3, 5)?
+        engine.disk.MemoryControl.crash()
+        let again = Pager.open("a.db", Options {})?
+        assert again.page_count() == 4
+        for id in ids { assert is_filled(mut again, id, 5)? }
+    }
+}
+
+test "uncommitted data is gone after crash" {
+    provide { engine.disk.Disk.Memory } {
+        let p = Pager.open("a.db", Options {})?
+        let ids = commit_pages(mut p, 1, 5)?
+        p.begin()?
+        fill(mut p, ids[0], 6)?
+        let _ = p.allocate()?
+        engine.disk.MemoryControl.crash()
+        let again = Pager.open("a.db", Options {})?
+        assert again.page_count() == 2
+        assert is_filled(mut again, ids[0], 5)?
+    }
+}
+
+test "rollback restores pages and page_count" {
+    provide { engine.disk.Disk.Memory } {
+        let p = Pager.open("a.db", Options {})?
+        let ids = commit_pages(mut p, 2, 5)?
+        p.begin()?
+        fill(mut p, ids[0], 6)?
+        p.free(ids[1])?
+        let _ = p.allocate()?
+        let _ = p.allocate()?
+        p.rollback()?
+        assert !p.in_transaction()
+        assert p.page_count() == 3
+        for id in ids { assert is_filled(mut p, id, 5)? }
+        assert commit_pages(mut p, 1, 7)?[0] == PageId { n: 4 }
+    }
+}
+
+test "torn log tail is discarded" {
+    provide { engine.disk.Disk.Memory } {
+        let (first, second) = commit_twice("a.db")?
+        let cuts = [at for at in first..second if (at - first) % engine.wal.FRAME_SIZE == 0]
+        assert cuts.len() == 4
+        cuts.push(first + 1)
+        cuts.push(first + engine.wal.FRAME_SIZE + 2000)
+        cuts.push(second - 1)
+        for cut in cuts {
+            let path = "cut$cut.db"
+            let _ = commit_twice(path)?
+            engine.disk.MemoryControl.crash()
+            let log = engine.disk.Disk.open("$path-wal", false)?
+            engine.disk.Disk.truncate(log, cut)?
+            engine.disk.Disk.close(log)
+            assert recovers_first_commit(path)?
+        }
+    }
+}
+
+test "corrupt frame checksum stops replay" {
+    provide { engine.disk.Disk.Memory } {
+        let (first, second) = commit_twice("a.db")?
+        for at in [first, first + engine.wal.FRAME_SIZE + 2000, second - 1] {
+            let path = "flip$at.db"
+            let _ = commit_twice(path)?
+            engine.disk.MemoryControl.crash()
+            let log = engine.disk.Disk.open("$path-wal", false)?
+            let byte = std.bytes.Bytes.new()
+            let _ = engine.disk.Disk.read_at(log, at, 1, mut byte)?
+            engine.disk.Disk.write_at(log, at, [byte.byte(0) ^ 1])?
+            engine.disk.Disk.close(log)
+            assert recovers_first_commit(path)?
+        }
+    }
+}
+
+test "checkpoint moves frames into the file and empties the log" {
+    provide { engine.disk.Disk.Memory } {
+        let p = Pager.open("a.db", Options {})?
+        let ids = commit_pages(mut p, 3, 5)?
+        assert engine.disk.Disk.size(p.file)? == 0
+        p.checkpoint()?
+        assert p.log.is_empty()
+        assert engine.disk.Disk.size(p.file)? == 4 * PAGE_SIZE
+        for id in ids { assert is_filled(mut p, id, 5)? }
+        engine.disk.MemoryControl.crash()
+        let again = Pager.open("a.db", Options {})?
+        for id in ids { assert is_filled(mut again, id, 5)? }
+    }
+}
+
+test "checkpoint inside a transaction moves only committed pages" {
+    provide { engine.disk.Disk.Memory } {
+        let p = Pager.open("a.db", Options {})?
+        let ids = commit_pages(mut p, 1, 5)?
+        p.begin()?
+        fill(mut p, ids[0], 6)?
+        p.checkpoint()?
+        assert is_filled(mut p, ids[0], 6)?
+        p.rollback()?
+        assert is_filled(mut p, ids[0], 5)?
+    }
+}
+
+test "failed checkpoint loses nothing" {
+    provide { engine.disk.Disk.Memory } {
+        // Four page writes, then the sync.
+        for n in 1..=5 {
+            // A power loss may keep the half-written file or lose it. The log is kept as it stands.
+            for file_kept in [true, false] {
+                let path = "n$n-$file_kept.db"
+                let p = Pager.open(path, Options {})?
+                let ids = commit_pages(mut p, 3, 5)?
+                engine.disk.MemoryControl.fail_after(n)
+                assert (try p.checkpoint()) is .Err(.Disk(.Io { .. }))
+                if file_kept { engine.disk.Disk.sync(p.file)? }
+                engine.disk.Disk.sync(p.log.file)?
+                engine.disk.MemoryControl.crash()
+                let again = Pager.open(path, Options {})?
+                for id in ids { assert is_filled(mut again, id, 5)? }
+                again.close()?
+                let last = Pager.open(path, Options {})?
+                for id in ids { assert is_filled(mut last, id, 5)? }
+            }
+        }
+    }
+}
+
+test "commit checkpoints a log past checkpoint_frames" {
+    provide { engine.disk.Disk.Memory } {
+        let p = Pager.open("a.db", Options { checkpoint_frames: 10 })?
+        let ids: Vec<PageId> = []
+        for byte in 1u8..=20 { ids.push(commit_pages(mut p, 1, byte)?[0]) }
+        assert p.log.len() < 12
+        engine.disk.MemoryControl.crash()
+        let again = Pager.open("a.db", Options {})?
+        for id in ids { assert is_filled(mut again, id, id.n.to_u8() - 1)? }
+    }
+}
+
+test "freed pages are reused by allocate" {
+    provide { engine.disk.Disk.Memory } {
+        let p = Pager.open("a.db", Options {})?
+        let ids = commit_pages(mut p, 3, 5)?
+        p.begin()?
+        p.free(ids[0])?
+        p.free(ids[2])?
+        p.commit()?
+        p.close()?
+        let again = Pager.open("a.db", Options {})?
+        again.begin()?
+        assert again.allocate()? == ids[2]
+        assert again.allocate()? == ids[0]
+        assert is_filled(mut again, ids[0], 0)?
+        assert again.page_count() == 4
+        assert again.allocate()? == PageId { n: 5 }
+    }
+}
+
+test "a damaged free list fails Corrupt" {
+    provide { engine.disk.Disk.Memory } {
+        let p = Pager.open("a.db", Options {})?
+        let ids = commit_pages(mut p, 1, 5)?
+        p.begin()?
+        p.free(ids[0])?
+        fill(mut p, ids[0], 9)?
+        assert (try p.allocate()) is .Err(.Corrupt { .. })
+    }
+}
+
+test "write outside a transaction fails NoTransaction" {
+    provide { engine.disk.Disk.Memory } {
+        let p = Pager.open("a.db", Options {})?
+        let ids = commit_pages(mut p, 1, 5)?
+        assert (try { let _ = p.write(ids[0])? }) is .Err(.NoTransaction)
+        assert (try p.allocate()) is .Err(.NoTransaction)
+        assert (try p.free(ids[0])) is .Err(.NoTransaction)
+        assert (try p.commit()) is .Err(.NoTransaction)
+        assert (try p.rollback()) is .Err(.NoTransaction)
+    }
+}
+
+test "begin inside a transaction fails InTransaction" {
+    provide { engine.disk.Disk.Memory } {
+        let p = Pager.open("a.db", Options {})?
+        p.begin()?
+        assert (try p.begin()) is .Err(.InTransaction)
+        assert p.in_transaction()
+    }
+}
+
+test "a cache of no pages fails InvalidOptions" {
+    provide { engine.disk.Disk.Memory } {
+        assert (try { let _ = Pager.open("a.db", Options { cache_pages: 0 })? }) is .Err(.InvalidOptions)
+    }
+}
+
+test "page numbers outside the file fail Corrupt" {
+    provide { engine.disk.Disk.Memory } {
+        let p = Pager.open("a.db", Options {})?
+        let _ = commit_pages(mut p, 1, 5)?
+        p.begin()?
+        for n in [0u32, 1, 3, std.u32.MAX] {
+            let id = PageId { n }
+            assert (try { let _ = p.read(id)? }) is .Err(.Corrupt { .. })
+            assert (try { let _ = p.write(id)? }) is .Err(.Corrupt { .. })
+            assert (try p.free(id)) is .Err(.Corrupt { .. })
+        }
+    }
+}
+
+test "second open is Locked" {
+    provide { engine.disk.Disk.Memory } {
+        let p = Pager.open("a.db", Options {})?
+        assert (try { let _ = Pager.open("a.db", Options {})? }) is .Err(.Disk(.Locked(_)))
+        p.close()?
+        let _ = Pager.open("a.db", Options {})?
+    }
+}
+
+test "open rejects files that are not databases" {
+    provide { engine.disk.Disk.Memory } {
+        overwrite("empty.db", [])?
+        assert Pager.open("empty.db", Options {})?.page_count() == 1
+
+        let state: u32 = 1
+        let noise = std.bytes.Bytes.new()
+        for _ in 0..100 {
+            state = std.hash.crc32c_from(state, b"noise")
+            noise.push_byte(state.to_u8())
+        }
+        overwrite("noise.db", noise)?
+        assert (try { let _ = Pager.open("noise.db", Options {})? }) is .Err(.NotADatabase(_))
+        // A refused file is unlocked again.
+        assert (try { let _ = Pager.open("noise.db", Options {})? }) is .Err(.NotADatabase(_))
+
+        let p = Pager.open("cut.db", Options {})?
+        let _ = commit_pages(mut p, 3, 5)?
+        p.close()?
+        let file = engine.disk.Disk.open("cut.db", false)?
+        engine.disk.Disk.truncate(file, 5000)?
+        engine.disk.Disk.close(file)
+        assert (try { let _ = Pager.open("cut.db", Options {})? }) is .Err(.Corrupt { .. })
+
+        Pager.open("magic.db", Options {})?.close()?
+        let header = engine.disk.Disk.open("magic.db", false)?
+        engine.disk.Disk.write_at(header, 0, b"X")?
+        engine.disk.Disk.close(header)
+        assert (try { let _ = Pager.open("magic.db", Options {})? }) is .Err(.NotADatabase(_))
+    }
+}
+
+test "open leaves the log of a file it rejects alone" {
+    provide { engine.disk.Disk.Memory } {
+        overwrite("other.db", Vec.filled(PAGE_SIZE, 7u8))?
+        overwrite("other.db-wal", b"someone else's log")?
+        assert (try { let _ = Pager.open("other.db", Options {})? }) is .Err(.NotADatabase(_))
+        let log = engine.disk.Disk.open("other.db-wal", false)?
+        assert engine.disk.Disk.size(log)? == 18
+    }
+}
+
+test "open rejects a header that contradicts itself" {
+    provide { engine.disk.Disk.Memory } {
+        for header in [Header { page_count: 0, free_head: 0 }, Header { page_count: 1, free_head: 1 }, Header { page_count: 1, free_head: 2 }] {
+            overwrite("a.db", encode_header(header))?
+            assert (try { let _ = Pager.open("a.db", Options {})? }) is .Err(.Corrupt { .. })
+        }
+    }
+}
+
+test "transaction larger than the cache" {
+    provide { engine.disk.Disk.Memory } {
+        let options = Options { cache_pages: 8 }
+        let p = Pager.open("a.db", options)?
+        let ids = commit_pages(mut p, 200, 5)?
+        engine.disk.MemoryControl.crash()
+
+        let again = Pager.open("a.db", options)?
+        for id in ids { assert is_filled(mut again, id, 5)? }
+        again.begin()?
+        for id in ids { fill(mut again, id, 6)? }
+        for id in ids { assert is_filled(mut again, id, 6)? }
+        again.rollback()?
+        for id in ids { assert is_filled(mut again, id, 5)? }
+        engine.disk.MemoryControl.crash()
+
+        let last = Pager.open("a.db", options)?
+        for id in ids { assert is_filled(mut last, id, 5)? }
+    }
+}
+
+test "failed commit leaves the last commit intact" {
+    provide { engine.disk.Disk.Memory } {
+        // The second commit is 19 page writes and a sync.
+        for n in 1..=20 {
+            let path = "n$n.db"
+            let p = Pager.open(path, Options {})?
+            let ids = commit_pages(mut p, 19, 5)?
+            p.begin()?
+            for id in ids { fill(mut p, id, 6)? }
+            engine.disk.MemoryControl.fail_after(n)
+            assert (try p.commit()) is .Err(.Disk(.Io { .. }))
+            engine.disk.MemoryControl.crash()
+            let again = Pager.open(path, Options {})?
+            for id in ids { assert is_filled(mut again, id, 5)? }
+        }
+    }
+}
+
+test "a commit whose sync failed does not turn up at the next open" {
+    provide { engine.disk.Disk.Memory } {
+        let p = Pager.open("a.db", Options {})?
+        let ids = commit_pages(mut p, 1, 5)?
+        p.begin()?
+        fill(mut p, ids[0], 6)?
+        engine.disk.MemoryControl.fail_after(2)
+        assert (try p.commit()) is .Err(.Disk(_))
+        // The process stops here, with no power loss and no checkpoint.
+        engine.disk.Disk.close(p.file)
+        p.log.close()
+        let again = Pager.open("a.db", Options {})?
+        assert is_filled(mut again, ids[0], 5)?
+    }
+}
+
+test "failed commit stays open to retry or roll back" {
+    provide { engine.disk.Disk.Memory } {
+        for n in 1..=3 {
+            let path = "n$n.db"
+            let p = Pager.open(path, Options {})?
+            let ids = commit_pages(mut p, 2, 5)?
+            p.begin()?
+            for id in ids { fill(mut p, id, 6)? }
+            engine.disk.MemoryControl.fail_after(n)
+            assert (try p.commit()) is .Err(.Disk(_))
+            assert p.in_transaction()
+            assert is_filled(mut p, ids[0], 6)?
+            if n == 3 { p.rollback()? } else { p.commit()? }
+            p.close()?
+            let again = Pager.open(path, Options {})?
+            for id in ids { assert is_filled(mut again, id, if n == 3 { 5 } else { 6 })? }
+        }
+    }
+}

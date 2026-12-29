@@ -1,0 +1,135 @@
+/// The write-ahead log, private to the engine: page images on their way to the database file.
+///
+/// The log is frames back to back from offset 0, with no header of its own. Integers are
+/// little-endian.
+///
+/// | Bytes      | Field                                                            |
+/// |------------|------------------------------------------------------------------|
+/// | 0..4       | page number                                                      |
+/// | 4..8       | commit marker: 1 on the last frame of a transaction, otherwise 0 |
+/// | 8..4104    | the page                                                         |
+/// | 4104..4108 | CRC-32C of bytes 0..4104, continued from the previous frame's    |
+///
+/// A transaction is committed once its last frame is synced. Recovery reads frames until the first
+/// that is short or fails its checksum, then keeps those up to the last commit marker. A bad frame
+/// is what a power loss leaves, so it ends the log and is not an error. Chaining the checksums means
+/// a frame counts only after the exact frames it was written behind.
+namespace engine.wal
+
+/// The size of one frame in bytes.
+pub const FRAME_SIZE: u64 = 4108
+priv const PAGE_AT: u64 = 8
+priv const CHECKSUM_AT: u64 = 4104
+
+/// An open log.
+pub struct Wal {
+    priv file: engine.disk.File
+    /// The frame being written or replayed, kept to reuse its storage.
+    priv frame: std.bytes.Bytes
+    /// The committed frame that holds the newest image of each page.
+    priv latest: Map<u32, u64>
+    /// Frames up to the last commit marker, and the checksum they end on.
+    priv committed: u64 = 0
+    priv committed_checksum: u32 = 0
+    /// The page in each frame after that, and the checksum they end on.
+    priv tail: Vec<u32>
+    priv checksum: u32 = 0
+}
+
+/// Opens or creates the log at `path` and replays it. Changes nothing in it: call `discard_tail`
+/// before the first `append`.
+pub fn Wal.open(path: str) -> Wal needs { engine.disk.Disk } fails { engine.disk.DiskError } {
+    let file = engine.disk.Disk.open(path, true)?
+    errdefer engine.disk.Disk.close(file)
+    let log = Wal { file, frame: std.bytes.Bytes.with_capacity(FRAME_SIZE), latest: Map.new(), tail: [] }
+    while log.replay_frame()? {}
+    log
+}
+
+/// Closes the file. Committed frames stay for the next `open`.
+pub fn Wal.close(log: Wal) needs { engine.disk.Disk } { engine.disk.Disk.close(log.file) }
+
+/// How many committed frames the log holds.
+pub fn Wal.len(log: Wal) -> u64 { log.committed }
+
+/// Whether the log holds no committed frame.
+pub fn Wal.is_empty(log: Wal) -> bool { log.committed == 0 }
+
+/// Every page with a committed image.
+pub fn Wal.pages(log: Wal) -> [u32] { log.latest.keys_view() }
+
+/// Whether `page` has a committed image.
+pub fn Wal.contains(log: Wal, page: u32) -> bool { log.latest.contains(page) }
+
+/// Appends the newest committed image of `page` to `into`, or returns `false` if there is none.
+pub fn Wal.read(log: Wal, page: u32, mut into: std.bytes.Bytes) -> bool needs { engine.disk.Disk } fails { engine.disk.DiskError } {
+    let .Some(at) = log.latest.get_cloned(page) else { return false }
+    let _ = engine.disk.Disk.read_at(log.file, at * FRAME_SIZE + PAGE_AT, engine.pager.PAGE_SIZE, mut into)?
+    true
+}
+
+/// Writes a frame after the last one. `commit` marks the end of a transaction, which `sync` then
+/// makes durable and visible to `read`.
+pub fn Wal.append(mut log: Wal, page: u32, data: [u8], commit: bool) needs { engine.disk.Disk } fails { engine.disk.DiskError } {
+    let at = log.committed + log.tail.len()
+    // The cut made by `reset` has to last before new frames land. Otherwise a power loss could keep
+    // some old frames, and replaying those would undo commits already in the database file.
+    if at == 0 { engine.disk.Disk.sync(log.file)? }
+    log.frame.clear()
+    log.frame.push_u32_le(page)
+    log.frame.push_u32_le(if commit { 1 } else { 0 })
+    log.frame.push_bytes(data)
+    let checksum = std.hash.crc32c_from(log.checksum, log.frame)
+    log.frame.push_u32_le(checksum)
+    engine.disk.Disk.write_at(log.file, at * FRAME_SIZE, log.frame)?
+    log.tail.push(page)
+    log.checksum = checksum
+}
+
+/// Makes every frame durable. The last one must carry the commit marker.
+pub fn Wal.sync(mut log: Wal) needs { engine.disk.Disk } fails { engine.disk.DiskError } {
+    engine.disk.Disk.sync(log.file)?
+    log.commit_tail()
+}
+
+/// Removes every frame after the last commit, for good.
+pub fn Wal.discard_tail(mut log: Wal) needs { engine.disk.Disk } fails { engine.disk.DiskError } {
+    log.tail.clear()
+    log.checksum = log.committed_checksum
+    engine.disk.Disk.truncate(log.file, log.committed * FRAME_SIZE)?
+    engine.disk.Disk.sync(log.file)?
+}
+
+/// Empties the log. Every image in it must already be durable in the database file. Losing the cut
+/// to a crash is harmless, since replaying the whole log again changes nothing.
+pub fn Wal.reset(mut log: Wal) needs { engine.disk.Disk } fails { engine.disk.DiskError } {
+    engine.disk.Disk.truncate(log.file, 0)?
+    log.latest.clear()
+    log.committed = 0
+    log.committed_checksum = 0
+    log.tail.clear()
+    log.checksum = 0
+}
+
+/// Takes in the next frame, or returns `false` if it is missing, short or fails its checksum.
+priv fn Wal.replay_frame(mut log: Wal) -> bool needs { engine.disk.Disk } fails { engine.disk.DiskError } {
+    let at = log.committed + log.tail.len()
+    log.frame.clear()
+    if engine.disk.Disk.read_at(log.file, at * FRAME_SIZE, FRAME_SIZE, mut log.frame)? < FRAME_SIZE { return false }
+    let checksum = std.hash.crc32c_from(log.checksum, log.frame.view_range(0, CHECKSUM_AT))
+    if checksum != std.bytes.load_u32_le(log.frame, CHECKSUM_AT) { return false }
+    log.tail.push(std.bytes.load_u32_le(log.frame, 0))
+    log.checksum = checksum
+    if std.bytes.load_u32_le(log.frame, 4) == 1 { log.commit_tail() }
+    true
+}
+
+/// Counts the frames after the last commit as committed.
+priv fn Wal.commit_tail(mut log: Wal) {
+    for page in log.tail {
+        log.latest.insert(page, log.committed)
+        log.committed += 1
+    }
+    log.tail.clear()
+    log.committed_checksum = log.checksum
+}
