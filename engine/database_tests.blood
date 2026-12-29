@@ -1,0 +1,542 @@
+namespace engine.database
+
+priv const BOOKS: str = """
+    CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL, year INTEGER, price REAL);
+    CREATE INDEX books_year ON books (year);
+    CREATE INDEX books_title ON books (title);
+    INSERT INTO books VALUES (1, 'Emma', 1815, 5), (2, 'Dracula', 1897, 7.5), (3, 'Ulysses', 1922, NULL), (4, 'Kim', NULL, 4);
+    CREATE TABLE notes (body TEXT, stars INTEGER);
+    CREATE INDEX notes_stars ON notes (stars);
+    INSERT INTO notes VALUES ('good', 5), ('bad', 1), ('fine', 3)
+    """
+
+/// Two tables with rows and indexes. `notes` has a hidden row id.
+priv fn open_books() -> Database needs { engine.disk.Disk } fails { Error } {
+    let db = Database.open("a.db")?
+    let _ = db.run(BOOKS)?
+    db
+}
+
+priv fn show_value(v: engine.value.Value) -> str {
+    match v {
+        .Null => "NULL"
+        .Int(i) => "$i"
+        .Real(r) => "$r"
+        .Text(s) => s.clone()
+    }
+}
+
+/// What each statement of `sql` gives, separated by `; `: rows as `1|a / 2|b`, a count as `3 rows`, or `done`.
+priv fn answer(mut db: Database, sql: str) -> str needs { engine.disk.Disk } fails { Error } {
+    let shown = [match outcome {
+        .Rows(found) => std.text.join([std.text.join([show_value(v) for v in row], "|") for row in found.rows], " / ")
+        .Changed(rows) => "$rows rows"
+        .Done => "done"
+    } for outcome in db.run(sql)?]
+    std.text.join(shown, "; ")
+}
+
+priv fn assert_answers(mut db: Database, cases: [(str, str)]) needs { engine.disk.Disk, std.test.Asserts } fails { Error } {
+    for (sql, want) in cases { std.test.assert_eq(sql, answer(mut db, sql)?, want) }
+}
+
+/// Every entry of `t` as text, in order.
+priv fn entries(mut db: Database, t: engine.btree.Tree) -> Vec<(Vec<u8>, Vec<u8>)> needs { engine.disk.Disk } fails { engine.btree.TreeError } {
+    let found = []
+    let key = std.bytes.Bytes.new()
+    let value = std.bytes.Bytes.new()
+    let cursor = t.scan(mut db.pager, .None, .None)?
+    while cursor.next(mut db.pager, mut key, mut value)? { found.push((key.view_of().to_vec(), value.view_of().to_vec())) }
+    found
+}
+
+/// The schema and every row, read without an index. Checks on the way that the schema in memory is the
+/// stored one, and that each index holds exactly the values of its table.
+priv fn dump(mut db: Database) -> str needs { engine.disk.Disk } fails { engine.btree.TreeError, engine.catalog.SchemaError, engine.record.Corrupt } {
+    let tables = engine.catalog.Catalog.load(mut db.pager)?.tables
+    assert db.catalog.tables == tables
+    let out = ""
+    for t in tables {
+        out.push("$t\n")
+        let rows = [(engine.btree.decode_row_id(entry.0)?, engine.record.decode(entry.1)?) for entry in entries(mut db, t.tree)?]
+        for row in rows { out.push("${row.0}: ${row.1}\n") }
+        for index in t.indexes {
+            let want: Vec<Vec<engine.value.Value>> = [[row.1[index.column].clone(), .Int(row.0)] for row in rows]
+            want.sort_by { a, b => engine.value.compare(a[0], b[0]).then(engine.value.compare(a[1], b[1])) }
+            let found = [engine.record.decode(entry.0)? for entry in entries(mut db, index.tree)?]
+            assert found == want
+        }
+    }
+    out
+}
+
+/// Fails its `sync` calls number `from` up to but not including `to`, counted from 0, and nothing else.
+priv layer FailingSync(from: u64, to: u64): engine.disk.Disk needs { engine.disk.Disk } {
+    let calls: Shared<Mutex<u64>> = Shared.new_mutex(0)
+
+    fn sync(file: engine.disk.File) fails { engine.disk.DiskError } {
+        let call = Shared.with_mutex(calls) { mut n =>
+            n += 1
+            n - 1
+        }
+        if call >= from && call < to { fail .Io { path: "", detail: "injected failure" } }
+        engine.disk.Disk.sync(file)?
+    }
+    ..
+}
+
+test "create, insert, select" {
+    provide { engine.disk.Disk.Memory } {
+        let db = Database.open("a.db")?
+        let outcomes = db.run("CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, r REAL); INSERT INTO t VALUES (NULL, 'x', 2); SELECT *, id + 1 AS next FROM t;")?
+        assert outcomes == [
+            .Done
+            .Changed(1)
+            .Rows(engine.exec.Rows { columns: ["id", "a", "r", "next"], rows: [[.Int(1), .Text("x"), .Real(2.0), .Int(2)]] })
+        ]
+        for nothing in ["", "  \n", "-- a comment", " ; ;"] { assert db.run(nothing)?.is_empty() }
+        db.close()?
+    }
+}
+
+test "multi-row insert returns Changed { rows: 3 }" {
+    provide { engine.disk.Disk.Memory } {
+        let db = open_books()?
+        assert db.run("INSERT INTO notes VALUES ('a', 1), ('b', 1 + 1), ('c', NULL)")? == [.Changed { rows: 3 }]
+        assert_answers(mut db, [("SELECT * FROM notes WHERE stars = 2", "b|2"), ("SELECT COUNT(*) FROM notes", "6")])?
+        let _ = dump(mut db)?
+    }
+}
+
+test "insert with a column list fills the rest with NULL" {
+    provide { engine.disk.Disk.Memory } {
+        let db = open_books()?
+        assert_answers(mut db, [
+            ("INSERT INTO books (PRICE, title) VALUES (1, 'It'), (2, 'She')", "2 rows")
+            ("SELECT * FROM books WHERE id > 4", "5|It|NULL|1.0 / 6|She|NULL|2.0")
+            ("INSERT INTO books (title, id) VALUES ('Dune', 100)", "1 rows")
+            ("INSERT INTO books (title) VALUES ('Emma')", "1 rows")
+            ("SELECT id FROM books WHERE title = 'Emma'", "1 / 101")
+        ])?
+        let _ = dump(mut db)?
+    }
+}
+
+test "insert refuses columns and rows that do not match" {
+    provide { engine.disk.Disk.Memory } {
+        let db = open_books()?
+        let before = dump(mut db)?
+        assert (try db.run("INSERT INTO notes (stars) VALUES (1), (1, 2)")) is .Err(.Exec(.Schema(.ColumnCount { want: 1, got: 2, .. })))
+        assert (try db.run("INSERT INTO notes VALUES ('a')")) is .Err(.Exec(.Schema(.ColumnCount { want: 2, got: 1, .. })))
+        assert (try db.run("INSERT INTO notes (nope) VALUES (1)")) is .Err(.Exec(.NoSuchColumn("nope")))
+        assert (try db.run("INSERT INTO notes (stars, STARS) VALUES (1, 2)")) is .Err(.Exec(.Misuse(_)))
+        assert (try db.run("INSERT INTO notes VALUES (body, 1)")) is .Err(.Exec(.NoSuchColumn("body")))
+        assert (try db.run("INSERT INTO notes VALUES ('a', COUNT(*))")) is .Err(.Exec(.Misuse(_)))
+        assert (try db.run("INSERT INTO notes VALUES ('a', 1.5)")) is .Err(.Exec(.Schema(.TypeMismatch { column: "stars", want: .Integer })))
+        assert (try db.run("INSERT INTO books (year) VALUES (1)")) is .Err(.Exec(.Schema(.NotNull("title"))))
+        assert dump(mut db)? == before
+    }
+}
+
+test "update and delete with and without WHERE" {
+    provide { engine.disk.Disk.Memory } {
+        let db = open_books()?
+        assert_answers(mut db, [
+            // Every value is computed from the old row.
+            ("UPDATE books SET price = year, year = id WHERE id >= 3", "2 rows")
+            ("SELECT id, year, price FROM books", "1|1815|5.0 / 2|1897|7.5 / 3|3|1922.0 / 4|4|NULL")
+            ("SELECT id FROM books WHERE year < 10", "3 / 4")
+            ("SELECT id FROM books WHERE year = 1922", "")
+            ("UPDATE books SET year = 2000", "4 rows")
+            ("SELECT id FROM books WHERE year = 2000", "1 / 2 / 3 / 4")
+            // Rows that match count even if nothing about them changes.
+            ("UPDATE books SET year = 2000 WHERE title LIKE '%a%'", "2 rows")
+            ("UPDATE books SET year = 1 WHERE id = 9", "0 rows")
+            ("DELETE FROM books WHERE title = 'Kim'", "1 rows")
+            ("SELECT id FROM books WHERE title >= 'A'", "2 / 1 / 3")
+            ("DELETE FROM books WHERE NULL", "0 rows")
+            // A hidden row id, found by an index and by a scan.
+            ("UPDATE notes SET body = 'great' WHERE stars > 3", "1 rows")
+            ("UPDATE notes SET stars = stars * 2 WHERE body LIKE '%a%'", "2 rows")
+            ("SELECT * FROM notes WHERE stars > 0", "bad|2 / fine|3 / great|10")
+            ("DELETE FROM notes WHERE stars = 3", "1 rows")
+            ("DELETE FROM notes WHERE body = 'bad'", "1 rows")
+            ("SELECT * FROM notes", "great|10")
+        ])?
+        let _ = dump(mut db)?
+        assert_answers(mut db, [
+            ("DELETE FROM books", "3 rows")
+            ("SELECT id FROM books WHERE year = 2000", "")
+            ("DELETE FROM books", "0 rows")
+            ("INSERT INTO books (title) VALUES ('New')", "1 rows")
+            ("SELECT id FROM books WHERE title = 'New'", "1")
+        ])?
+        let _ = dump(mut db)?
+    }
+}
+
+test "update and delete take a scan when a search cannot run" {
+    provide { engine.disk.Disk.Memory } {
+        let db = open_books()?
+        // The key overflows, but another term refuses every row first.
+        assert_answers(mut db, [
+            ("UPDATE books SET year = 0 WHERE 0 AND year = 9223372036854775807 + 1", "0 rows")
+            ("DELETE FROM books WHERE 0 AND id = 9223372036854775807 + 1", "0 rows")
+        ])?
+        assert (try db.run("DELETE FROM books WHERE id = 9223372036854775807 + 1")) is .Err(.Exec(.Overflow))
+    }
+}
+
+test "update of the indexed column that finds the rows visits each once" {
+    provide { engine.disk.Disk.Memory } {
+        let db = Database.open("a.db")?
+        let _ = db.run("CREATE TABLE t (n INTEGER); CREATE INDEX t_n ON t (n); BEGIN")?
+        for i in 0u64..1000 { let _ = db.run("INSERT INTO t VALUES ($i)")? }
+        assert_answers(mut db, [
+            ("COMMIT; EXPLAIN UPDATE t SET n = n + 10 WHERE n >= 0", "done; SEARCH t USING INDEX t_n (n >= ?)")
+            ("UPDATE t SET n = n + 10 WHERE n >= 0", "1000 rows")
+            ("SELECT COUNT(*), MIN(n), MAX(n), SUM(n) FROM t", "1000|10|1009|509500")
+            ("UPDATE t SET n = 5 WHERE n > 5", "1000 rows")
+            ("SELECT COUNT(*) FROM t WHERE n = 5", "1000")
+        ])?
+        let _ = dump(mut db)?
+    }
+}
+
+test "update that changes the primary key" {
+    provide { engine.disk.Disk.Memory } {
+        let db = open_books()?
+        assert_answers(mut db, [
+            ("UPDATE books SET id = 10, year = 1 WHERE id = 2", "1 rows")
+            ("SELECT id FROM books WHERE title = 'Dracula'", "10")
+            // Neighbours move out of each other's way, in either direction.
+            ("UPDATE books SET id = id + 1", "4 rows")
+            ("SELECT id, title FROM books", "2|Emma / 4|Ulysses / 5|Kim / 11|Dracula")
+            ("UPDATE books SET id = id - 1", "4 rows")
+            ("SELECT id, title FROM books", "1|Emma / 3|Ulysses / 4|Kim / 10|Dracula")
+            // Two rows trade places, and a third keeps its key.
+            ("UPDATE books SET id = 5 - id WHERE id < 5", "3 rows")
+            ("SELECT id, title FROM books", "1|Kim / 2|Ulysses / 4|Emma / 10|Dracula")
+        ])?
+        let before = dump(mut db)?
+        // Taken by a row that does not move, and wanted by two rows.
+        for sql in ["UPDATE books SET id = 2 WHERE id = 1", "UPDATE books SET id = 7"] {
+            assert (try db.run(sql)) is .Err(.Exec(.Schema(.DuplicateKey { .. })))
+            assert dump(mut db)? == before
+        }
+        assert (try db.run("UPDATE books SET id = NULL")) is .Err(.Exec(.Schema(.NotNull("id"))))
+        assert dump(mut db)? == before
+    }
+}
+
+test "explicit transaction commits" {
+    provide { engine.disk.Disk.Memory } {
+        let db = open_books()?
+        assert !db.in_transaction()
+        assert answer(mut db, "BEGIN TRANSACTION; DELETE FROM notes WHERE stars < 5; SELECT body FROM notes")? == "done; 2 rows; good"
+        assert db.in_transaction()
+        assert answer(mut db, "CREATE TABLE extra (a TEXT); INSERT INTO extra VALUES ('x'); COMMIT")? == "done; 1 rows; done"
+        assert !db.in_transaction()
+        let before = dump(mut db)?
+        engine.disk.MemoryControl.crash()
+        let again = Database.open("a.db")?
+        assert dump(mut again)? == before
+    }
+}
+
+test "rollback undoes DDL and DML" {
+    provide { engine.disk.Disk.Memory } {
+        let db = open_books()?
+        let before = dump(mut db)?
+        for _ in 0u64..2 {
+            assert_answers(mut db, [
+                ("BEGIN; DROP TABLE books; CREATE TABLE books (a TEXT)", "done; done; done")
+                ("INSERT INTO books VALUES ('x'); CREATE INDEX i ON books (a); DROP INDEX notes_stars; UPDATE notes SET body = 'x'", "1 rows; done; done; 3 rows")
+                ("SELECT a FROM books WHERE a = 'x'", "x")
+                ("ROLLBACK", "done")
+            ])?
+            assert !db.in_transaction()
+            assert_answers(mut db, [("SELECT title FROM books WHERE year = 1815", "Emma")])?
+            assert dump(mut db)? == before
+        }
+        // The names are free again.
+        assert_answers(mut db, [
+            ("BEGIN; CREATE TABLE t (a TEXT); CREATE INDEX i ON t (a); INSERT INTO t VALUES ('old'); ROLLBACK", "done; done; done; 1 rows; done")
+            ("CREATE TABLE t (b INTEGER); CREATE INDEX i ON t (b); INSERT INTO t VALUES (1); SELECT b FROM t WHERE b = 1", "done; done; 1 rows; 1")
+        ])?
+        let _ = dump(mut db)?
+    }
+}
+
+test "autocommit survives crash, open transaction does not" {
+    provide { engine.disk.Disk.Memory } {
+        let db = open_books()?
+        let _ = db.run("INSERT INTO notes VALUES ('kept', 4)")?
+        let committed = dump(mut db)?
+        let _ = db.run("BEGIN; INSERT INTO notes VALUES ('lost', 4); DROP TABLE books; CREATE TABLE lost (a TEXT)")?
+        engine.disk.MemoryControl.crash()
+        let again = Database.open("a.db")?
+        assert !again.in_transaction()
+        assert dump(mut again)? == committed
+    }
+}
+
+test "close rolls back an open transaction" {
+    provide { engine.disk.Disk.Memory } {
+        let db = open_books()?
+        let committed = dump(mut db)?
+        let _ = db.run("BEGIN; DELETE FROM books")?
+        db.close()?
+        let again = Database.open("a.db")?
+        assert dump(mut again)? == committed
+        again.close()?
+    }
+}
+
+test "a close that fails loses nothing" {
+    provide { engine.disk.Disk.Memory } {
+        let db = open_books()?
+        let _ = db.run("BEGIN; DELETE FROM books")?
+        engine.disk.MemoryControl.fail_after(1)
+        assert (try db.close()) is .Err(.Storage(.Disk(_)))
+        let again = Database.open("a.db")?
+        assert_answers(mut again, [("SELECT COUNT(*) FROM books", "4")])?
+        let _ = dump(mut again)?
+    }
+}
+
+/// Statements that fail, some only after they have changed rows, on [[open_books]].
+priv const FAILING: [str; 19] = [
+    "INSERT INTO books VALUES (8, 'a', 1, 1), (9, 'b', 1, 1), (10, NULL, 1, 1)"
+    "INSERT INTO books VALUES (8, 'a', 1, 1), (1, 'b', 1, 1)"
+    "INSERT INTO notes VALUES ('a', 1), ('b', 'c')"
+    "INSERT INTO notes VALUES ('a', 1), ('b', 9223372036854775807 + stars)"
+    "INSERT INTO notes VALUES ('a', 1), ('b', 9223372036854775807 + 1)"
+    "UPDATE books SET title = NULL"
+    "UPDATE books SET title = NULL WHERE id = 3"
+    "UPDATE books SET id = 3 WHERE id > 1"
+    "UPDATE books SET id = id + 2 WHERE id < 3"
+    "UPDATE books SET id = 5 - id, title = NULL"
+    "UPDATE books SET year = 9223372036854775807 + id - 2"
+    "UPDATE notes SET stars = 'a'"
+    "DELETE FROM notes WHERE 9223372036854775807 + stars - 4 > 0"
+    "DELETE FROM nope"
+    "CREATE TABLE books (a TEXT)"
+    "CREATE INDEX notes_stars ON notes (body)"
+    "DROP TABLE nope"
+    "DROP INDEX nope"
+    "SELECT nope FROM books"
+]
+
+test "a failed statement changes nothing, in or out of a transaction" {
+    provide { engine.disk.Disk.Memory } {
+        let db = open_books()?
+        for is_open in [false, true] {
+            if is_open { let _ = db.run("BEGIN; INSERT INTO notes VALUES ('mine', 2); UPDATE books SET price = 1; CREATE TABLE own (a TEXT)")? }
+            let before = dump(mut db)?
+            for sql in FAILING {
+                std.test.assert_eq(sql, (try db.run(sql)) is .Err(.Exec(_)), true)
+                std.test.assert_eq(sql, db.in_transaction(), is_open)
+                std.test.assert_eq(sql, dump(mut db)?, before)
+            }
+        }
+        // The transaction still holds what it did before the failures, and can go on.
+        assert_answers(mut db, [("INSERT INTO own VALUES ('x'); COMMIT; SELECT body FROM notes WHERE stars = 2", "1 rows; done; mine")])?
+        let committed = dump(mut db)?
+        engine.disk.MemoryControl.crash()
+        let again = Database.open("a.db")?
+        assert dump(mut again)? == committed
+    }
+}
+
+test "failed statement leaves no partial rows" {
+    provide { engine.disk.Disk.Memory } {
+        let db = open_books()?
+        assert (try db.run("INSERT INTO books (title) VALUES ('a'), ('b'), (NULL)")) is .Err(.Exec(.Schema(.NotNull("title"))))
+        assert_answers(mut db, [("SELECT COUNT(*) FROM books", "4"), ("SELECT id FROM books WHERE title = 'a'", "")])?
+    }
+}
+
+test "a schema change that fails half-way is undone" {
+    provide { engine.disk.Disk.Memory } {
+        let db = open_books()?
+        let _ = db.run("CREATE TABLE wide (a TEXT); INSERT INTO wide VALUES ('short'), ('${"x".repeat(995)}')")?
+        for is_open in [false, true] {
+            if is_open { let _ = db.run("BEGIN; DELETE FROM notes")? }
+            let before = dump(mut db)?
+            // The row fits its table by a byte, but an index entry is longer.
+            assert (try db.run("CREATE INDEX i ON wide (a)")) is .Err(.Exec(.Schema(.Tree(.TooLarge { .. }))))
+            assert (try db.run("CREATE TABLE ${"t".repeat(2000)} (a TEXT)")) is .Err(.Exec(.Schema(.Tree(.TooLarge { .. }))))
+            assert dump(mut db)? == before
+            assert answer(mut db, "CREATE INDEX i ON notes (body); DROP INDEX i")? == "done; done"
+        }
+        assert (try db.run("INSERT INTO wide VALUES ('${"x".repeat(996)}')")) is .Err(.Exec(.Schema(.TooLarge { .. })))
+    }
+}
+
+test "run stops at the first failure and keeps what came before" {
+    provide { engine.disk.Disk.Memory } {
+        let db = open_books()?
+        assert (try db.run("DELETE FROM notes WHERE stars = 1; DELETE FROM nope; DELETE FROM notes")) is .Err(.Exec(_))
+        assert_answers(mut db, [("SELECT stars FROM notes", "5 / 3")])?
+        // Nothing runs if any of it does not parse.
+        assert (try db.run("DELETE FROM notes; DELETE nope")) is .Err(.Parse(_))
+        assert_answers(mut db, [("SELECT stars FROM notes", "5 / 3")])?
+    }
+}
+
+test "BEGIN twice fails Transaction" {
+    provide { engine.disk.Disk.Memory } {
+        let db = open_books()?
+        assert (try db.run("BEGIN; DELETE FROM notes; BEGIN")) is .Err(.Transaction(_))
+        assert db.in_transaction()
+        assert_answers(mut db, [("SELECT COUNT(*) FROM notes; ROLLBACK; SELECT COUNT(*) FROM notes", "0; done; 3")])?
+    }
+}
+
+test "COMMIT with none open fails Transaction" {
+    provide { engine.disk.Disk.Memory } {
+        let db = open_books()?
+        assert (try db.run("COMMIT")) is .Err(.Transaction(_))
+        assert (try db.run("ROLLBACK")) is .Err(.Transaction(_))
+        assert_answers(mut db, [("BEGIN; COMMIT; BEGIN; ROLLBACK", "done; done; done; done")])?
+        assert (try db.run("COMMIT")) is .Err(.Transaction(_))
+    }
+}
+
+test "EXPLAIN returns plan lines" {
+    provide { engine.disk.Disk.Memory } {
+        let db = open_books()?
+        let before = dump(mut db)?
+        assert db.run("EXPLAIN SELECT * FROM books WHERE year = 1 AND price > 2 LIMIT 1")? == [.Rows(engine.exec.Rows {
+            columns: ["plan"]
+            rows: [[.Text("SEARCH books USING INDEX books_year (year = ?)")], [.Text("FILTER")], [.Text("LIMIT")]]
+        })]
+        assert_answers(mut db, [
+            ("EXPLAIN DELETE FROM books", "SCAN books")
+            ("EXPLAIN UPDATE books SET year = 1 WHERE id < 5", "SEARCH books USING PRIMARY KEY (< ?)")
+            ("EXPLAIN INSERT INTO notes VALUES ('a', 1)", "INSERT")
+            ("EXPLAIN BEGIN", "BEGIN")
+        ])?
+        // It runs nothing.
+        assert !db.in_transaction()
+        assert dump(mut db)? == before
+    }
+}
+
+test "each error kind is reachable" {
+    provide { engine.disk.Disk.Memory } {
+        let db = open_books()?
+        assert (try db.run("SELEC 1")) is .Err(.Parse(engine.parser.ParseError { line: 1, column: 1, .. }))
+        assert (try db.run("SELECT * FROM nope")) is .Err(.Exec(.Schema(.NoSuchTable("nope"))))
+        assert (try db.run("COMMIT")) is .Err(.Transaction(_))
+        assert (try Database.open("a.db")) is .Err(.Storage(.Disk(.Locked(_))))
+        engine.disk.MemoryControl.fail_after(1)
+        assert (try db.run("DELETE FROM books")) is .Err(.Storage(.Disk(.Io { .. })))
+    }
+}
+
+test "a failed open can be tried again" {
+    provide { engine.disk.Disk.Memory } {
+        // Creating the file, and then the schema, each write and sync.
+        for n in 1u64..=5 {
+            engine.disk.MemoryControl.fail_after(n)
+            assert (try Database.open("$n.db")) is .Err(.Storage(.Disk(_)))
+            let db = Database.open("$n.db")?
+            assert_answers(mut db, [("CREATE TABLE t (a TEXT); SELECT * FROM t", "done; ")])?
+        }
+        assert (try Database.open_with("a.db", engine.pager.Options { cache_pages: 0 })) is .Err(.Storage(.InvalidOptions))
+    }
+}
+
+test "a commit that fails changes nothing, wherever the disk fails" {
+    provide { engine.disk.Disk.Memory } {
+        let db = open_books()?
+        let before = dump(mut db)?
+        let failures = 0u64
+        for n in 1u64..100 {
+            engine.disk.MemoryControl.fail_after(n)
+            if (try db.run("UPDATE books SET year = 1; CREATE TABLE t (a TEXT)")) is .Ok(_) { break }
+            failures += 1
+            engine.disk.MemoryControl.fail_after(0)
+            if dump(mut db)? != before {
+                // The failure was in the second statement.
+                assert_answers(mut db, [("SELECT COUNT(*) FROM books WHERE year = 1", "4")])?
+            }
+            assert db.catalog.table("t") is .None
+            let _ = db.run("DELETE FROM books; INSERT INTO books VALUES (1, 'Emma', 1815, 5), (2, 'Dracula', 1897, 7.5), (3, 'Ulysses', 1922, NULL), (4, 'Kim', NULL, 4)")?
+            assert dump(mut db)? == before
+        }
+        assert failures > 4 && failures < 99
+    }
+}
+
+test "a COMMIT that fails leaves the transaction open" {
+    provide { engine.disk.Disk.Memory } {
+        let db = open_books()?
+        let _ = db.run("BEGIN; DELETE FROM notes WHERE stars = 1; CREATE TABLE t (a TEXT)")?
+        let changed = dump(mut db)?
+        engine.disk.MemoryControl.fail_after(1)
+        assert (try db.run("COMMIT")) is .Err(.Storage(_))
+        assert db.in_transaction()
+        assert dump(mut db)? == changed
+        assert_answers(mut db, [("INSERT INTO t VALUES ('x'); COMMIT", "1 rows; done")])?
+        engine.disk.MemoryControl.crash()
+        let again = Database.open("a.db")?
+        assert_answers(mut again, [("SELECT * FROM t; SELECT COUNT(*) FROM notes", "x; 2")])?
+    }
+}
+
+test "nothing runs until a failed rollback has worked" {
+    provide { engine.disk.Disk.Memory } {
+        let setup = open_books()?
+        let before = dump(mut setup)?
+        setup.close()?
+        // Opening syncs once. The sync of the commit fails, then two tries to take it out of the log again, and then the try
+        // that the next statement makes.
+        provide { FailingSync(1, 5) } {
+            let db = Database.open("a.db")?
+            assert (try db.run("DELETE FROM books")) is .Err(.Storage(.Disk(_)))
+            assert !db.in_transaction()
+            assert (try db.run("SELECT * FROM books")) is .Err(.Storage(.Disk(_)))
+            // Now the disk works again.
+            assert_answers(mut db, [("SELECT COUNT(*) FROM books", "4")])?
+            assert dump(mut db)? == before
+            assert_answers(mut db, [("DELETE FROM notes", "3 rows")])?
+        }
+        engine.disk.MemoryControl.crash()
+        let again = Database.open("a.db")?
+        assert_answers(mut again, [("SELECT COUNT(*) FROM notes; SELECT COUNT(*) FROM books", "0; 4")])?
+    }
+}
+
+test "ten thousand rows in one transaction" {
+    provide { engine.disk.Disk.Memory } {
+        let db = Database.open_with("a.db", engine.pager.Options { cache_pages: 8 })?
+        let _ = db.run("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER); CREATE INDEX t_n ON t (n); BEGIN")?
+        for i in 0u64..10000 { let _ = db.run("INSERT INTO t (n) VALUES (${i * 7919 % 10000})")? }
+        // Takes out half the rows before the first collision.
+        assert (try db.run("UPDATE t SET id = id + 5000 WHERE id <= 5000")) is .Err(.Exec(.Schema(.DuplicateKey { .. })))
+        assert_answers(mut db, [
+            ("COMMIT", "done")
+            ("SELECT COUNT(*), MIN(n), MAX(n), SUM(n), MAX(id) FROM t", "10000|0|9999|49995000|10000")
+            ("SELECT id FROM t WHERE n = 7919", "2")
+        ])?
+        let committed = dump(mut db)?
+        engine.disk.MemoryControl.crash()
+        let again = Database.open("a.db")?
+        assert dump(mut again)? == committed
+        assert_answers(mut again, [("DELETE FROM t; SELECT COUNT(*) FROM t", "10000 rows; 0")])?
+        let _ = dump(mut again)?
+    }
+}
+
+test "errors print" {
+    provide { engine.disk.Disk.Memory } {
+        let db = open_books()?
+        for (sql, want) in [("SELECT * FROM nope", "nope"), ("SELEC", "SELEC"), ("COMMIT", "no transaction is open")] {
+            std.test.assert_eq(sql, (try db.run(sql)) is .Err(e) && "$e".contains(want), true)
+        }
+        assert (try Database.open("a.db")) is .Err(e) && "$e".contains("a.db")
+    }
+}

@@ -1,0 +1,207 @@
+/// A small SQL database that keeps its data in one file and survives power loss.
+///
+/// ```blood
+/// let db = engine.database.Database.open("shop.db")?
+/// let _ = db.run("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO items (name) VALUES ('tea')")?
+/// for outcome in db.run("SELECT name FROM items")? {
+///     if outcome is .Rows(found) { dbg(found.rows) }
+/// }
+/// db.close()?
+/// ```
+///
+/// The engine is a stack of layers, and each only knows those below it:
+///
+/// | Layer               | What it adds                                                       |
+/// |---------------------|--------------------------------------------------------------------|
+/// | [[engine.database]] | SQL text in and results out, and transactions around statements    |
+/// | [[engine.exec]]     | running statements, as [[engine.plan]] and [[engine.eval]] prepare |
+/// | [[engine.parser]]   | SQL text as [[engine.ast]]                                         |
+/// | [[engine.catalog]]  | tables, indexes and constraints                                    |
+/// | [[engine.btree]]    | sorted maps, whose entries [[engine.record]] encodes               |
+/// | [[engine.pager]]    | fixed-size pages and atomic commits, through [[engine.wal]]        |
+/// | [[engine.disk]]     | the files, as a service that tests replace                         |
+namespace engine.database
+
+/// Why a call failed.
+@derive(Show)
+pub enum Error {
+    Parse(engine.parser.ParseError)
+    Exec(engine.exec.ExecError)
+    /// The disk refused, or the file is damaged or no database. This is never inside `Exec`.
+    Storage(engine.pager.PagerError)
+    /// `BEGIN` inside a transaction, or `COMMIT` or `ROLLBACK` outside one.
+    Transaction { why: str }
+}
+
+/// What a statement gives.
+@derive(Eq, Show)
+pub enum Outcome {
+    /// Of a `SELECT`, or of an `EXPLAIN`, which has one column called `plan`.
+    Rows(engine.exec.Rows)
+    /// How many rows an `INSERT`, `UPDATE` or `DELETE` wrote. An `UPDATE` counts every row that matched.
+    Changed { rows: u64 }
+    /// Of a statement about the schema or a transaction.
+    Done
+}
+
+/// An open database.
+pub struct Database {
+    priv pager: engine.pager.Pager
+    priv catalog: engine.catalog.Catalog
+    /// Whether `BEGIN` has run. The pager also has a transaction open during a statement outside one.
+    priv in_transaction: bool = false
+    /// Whether [[Database.restore]] has to work before the next statement may run, since `catalog` or the
+    /// pager may still hold something that was rolled back.
+    priv is_stale: bool = false
+}
+
+/// Opens or creates the database at `path`. It stays locked until [[Database.close]].
+pub fn Database.open(path: str) -> Database needs { engine.disk.Disk } fails { Error } {
+    Database.open_with(path, engine.pager.Options {})?
+}
+
+/// [[Database.open]] with a cache and a log of other sizes.
+pub fn Database.open_with(path: str, options: engine.pager.Options) -> Database needs { engine.disk.Disk } fails { Error } {
+    let pager = engine.pager.Pager.open(path, options) catch { e => fail .Storage(e) }
+    let catalog = engine.catalog.Catalog.load(mut pager) catch { e => {
+        // The file would stay locked.
+        pager.close() catch { worse => fail .Storage(worse) }
+        fail schema_error(e)
+    } }
+    Database { pager, catalog }
+}
+
+/// Closes the database, and rolls back a transaction that is still open. On failure it is closed all the
+/// same, and nothing that was committed is lost.
+pub fn Database.close(move db: Database) needs { engine.disk.Disk } fails { Error } {
+    let Database { pager, .. } = move db
+    pager.close() catch { e => fail .Storage(e) }
+}
+
+/// Whether a transaction that `BEGIN` started is open.
+pub fn Database.in_transaction(db: Database) -> bool { db.in_transaction }
+
+/// Runs every statement in `sql` and returns one [[Outcome]] for each. If any of it does not parse, none
+/// of it runs.
+///
+/// This stops at the first statement that fails. That one changes nothing, in or out of a transaction, and
+/// a transaction stays open (see [[Database.run_statement]]). Those before it have done their work, but
+/// their outcomes are lost. To see each outcome as it comes, give the statements of
+/// [[engine.parser.parse]] to [[Database.run_statement]] one by one.
+pub fn Database.run(mut db: Database, sql: str) -> Vec<Outcome> needs { engine.disk.Disk } fails { Error } {
+    let script = engine.parser.parse(sql) catch { e => fail .Parse(e) }
+    [db.run_statement(s)? for s in script]
+}
+
+/// Runs one statement.
+///
+/// Outside a transaction, whatever the statement changes is durable once this returns. Between `BEGIN` and
+/// `COMMIT` nothing is, and `ROLLBACK` takes back all of it, changes to the schema included.
+///
+/// A statement that fails changes nothing. Inside a transaction only its own changes are undone, and the
+/// transaction stays open with those of the statements before it. That goes for `COMMIT` too, which can be
+/// tried again.
+///
+/// If the disk fails so badly that a change cannot be undone, every later statement first tries again to
+/// undo it, and fails with `Storage` until that works. Should the program stop before then, the next
+/// [[Database.open]] may find the change committed.
+pub fn Database.run_statement(mut db: Database, s: engine.ast.Statement) -> Outcome needs { engine.disk.Disk } fails { Error } {
+    if db.is_stale {
+        db.restore()?
+        db.is_stale = false
+    }
+    if db.in_transaction { db.pager.mark() }
+    try {
+        if is_write(s) && !db.in_transaction { db.commit_alone(s)? } else { db.execute(s)? }
+    } catch { e => {
+        db.is_stale = (try db.restore()) is .Err(_)
+        fail e
+    } }
+}
+
+/// Undoes what a failed statement did, and reads the schema again.
+priv fn Database.restore(mut db: Database) needs { engine.disk.Disk } fails { Error } {
+    if db.in_transaction {
+        db.pager.undo()
+    } else if db.pager.in_transaction() {
+        db.pager.rollback() catch { e => fail .Storage(e) }
+    }
+    db.catalog = engine.catalog.Catalog.load(mut db.pager) catch { e => fail schema_error(e) }
+}
+
+/// Runs a statement in a transaction of its own, which stays open if anything fails.
+priv fn Database.commit_alone(mut db: Database, s: engine.ast.Statement) -> Outcome needs { engine.disk.Disk } fails { Error } {
+    db.pager.begin() catch { e => fail .Storage(e) }
+    let outcome = db.execute(s)?
+    db.pager.commit() catch { e => fail .Storage(e) }
+    outcome
+}
+
+/// Whether `s` changes rows or the schema.
+priv fn is_write(s: engine.ast.Statement) -> bool {
+    match s {
+        .Insert { .. } | .Update { .. } | .Delete { .. } => true
+        .CreateTable { .. } | .DropTable(_) | .CreateIndex { .. } | .DropIndex(_) => true
+        .Select(_) | .Explain(_) | .Begin | .Commit | .Rollback => false
+    }
+}
+
+/// Runs a statement. If it fails, some of its changes may remain.
+priv fn Database.execute(mut db: Database, s: engine.ast.Statement) -> Outcome needs { engine.disk.Disk } fails { Error } {
+    match s {
+        .Select(select) => .Rows(engine.exec.select(db.catalog, mut db.pager, select) catch { e => fail exec_error(e) })
+        .Explain(_) => {
+            let lines = engine.plan.explain(db.catalog, s) catch { e => fail exec_error(e) }
+            .Rows(engine.exec.Rows { columns: ["plan"], rows: [[.Text(line.clone())] for line in lines] })
+        }
+        .Insert { table, columns, rows } => {
+            .Changed(engine.exec.insert(db.catalog, mut db.pager, table, columns, rows) catch { e => fail exec_error(e) })
+        }
+        .Update { table, sets, filter } => {
+            .Changed(engine.exec.update(db.catalog, mut db.pager, table, sets, filter) catch { e => fail exec_error(e) })
+        }
+        .Delete { table, filter } => .Changed(engine.exec.delete(db.catalog, mut db.pager, table, filter) catch { e => fail exec_error(e) })
+        .CreateTable { name, columns } => {
+            db.catalog.create_table(mut db.pager, name, columns) catch { e => fail schema_error(e) }
+            .Done
+        }
+        .DropTable(name) => {
+            db.catalog.drop_table(mut db.pager, name) catch { e => fail schema_error(e) }
+            .Done
+        }
+        .CreateIndex { name, table, column } => {
+            db.catalog.create_index(mut db.pager, name, table, column) catch { e => fail schema_error(e) }
+            .Done
+        }
+        .DropIndex(name) => {
+            db.catalog.drop_index(mut db.pager, name) catch { e => fail schema_error(e) }
+            .Done
+        }
+        .Begin => {
+            if db.in_transaction { fail .Transaction("a transaction is already open") }
+            db.pager.begin() catch { e => fail .Storage(e) }
+            db.in_transaction = true
+            .Done
+        }
+        .Commit => {
+            if !db.in_transaction { fail .Transaction("no transaction is open") }
+            db.pager.commit() catch { e => fail .Storage(e) }
+            db.in_transaction = false
+            .Done
+        }
+        .Rollback => {
+            if !db.in_transaction { fail .Transaction("no transaction is open") }
+            db.pager.rollback() catch { e => fail .Storage(e) }
+            db.in_transaction = false
+            db.is_stale = true
+            .Done
+        }
+    }
+}
+
+/// Gives trouble with the disk or the file one place in [[Error]], however deep it came up.
+priv fn exec_error(move e: engine.exec.ExecError) -> Error {
+    if e is .Schema(.Tree(.Pager(cause))) { .Storage(cause.clone()) } else { .Exec(e) }
+}
+
+priv fn schema_error(move e: engine.catalog.SchemaError) -> Error { exec_error(.Schema(e)) }
