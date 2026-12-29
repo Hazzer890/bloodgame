@@ -36,7 +36,7 @@ test "row errors" {
         (.Exec(.Schema(.TooLarge { table: "items", bytes: 2048, max: 1012 })), "a row cannot be larger than 1012 bytes (this one is 2048)"),
         (.Exec(.Schema(.ColumnCount { table: "items", want: 3, got: 2 })), "wrong number of values for items: expected 3, found 2"),
         (.Exec(.Schema(.TypeMismatch { column: "qty", want: .Integer })), "column qty only takes INTEGER"),
-        (.Exec(.Schema(.TypeMismatch { column: "price", want: .Real })), "column price only takes REAL"),
+        (.Exec(.Schema(.TypeMismatch { column: "price", want: .Real })), "column price needs a number"),
         (.Exec(.Schema(.TypeMismatch { column: "name", want: .Text })), "column name only takes TEXT"),
         (.Exec(.Schema(.NotNull("name"))), "column name cannot be NULL"),
         (.Exec(.Schema(.DuplicateKey { table: "items", row_id: 7 })), "items already has a row with primary key 7"),
@@ -48,7 +48,7 @@ test "row errors" {
 
 test "tree errors" {
     assert_texts([
-        (.Exec(.Schema(.Tree(.TooLarge { bytes: 2048, max: 1012 }))), "a name or an index entry cannot be larger than 1012 bytes (this one is 2048)"),
+        (.Exec(.Schema(.Tree(.TooLarge { bytes: 2048, max: 1012 }))), "a name or an indexed value is too long: its entry takes 2048 bytes, and the limit is 1012"),
         (.Exec(.Schema(.Tree(.InvalidKey("not a record")))), "invalid key: not a record"),
         (.Exec(.Schema(.Tree(.Duplicate))), "the key is already there"),
         (.Exec(.Schema(.Tree(.Pager(.NoTransaction)))), "no transaction is open"),

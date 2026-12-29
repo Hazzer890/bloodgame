@@ -35,7 +35,7 @@ priv fn schema_text(e: engine.catalog.SchemaError) -> str {
         .BadSchema(why) => why.clone()
         .TooLarge { bytes, max, .. } => "a row cannot be larger than $max bytes (this one is $bytes)"
         .ColumnCount { table, want, got } => "wrong number of values for $table: expected $want, found $got"
-        .TypeMismatch { column, want } => "column $column only takes ${type_text(want)}"
+        .TypeMismatch { column, want } => "column $column ${need_text(want)}"
         .NotNull(column) => "column $column cannot be NULL"
         .DuplicateKey { table, row_id } => "$table already has a row with primary key $row_id"
         .PrimaryKeyChanged { table, row_id } => "cannot change primary key $row_id of $table"
@@ -44,18 +44,18 @@ priv fn schema_text(e: engine.catalog.SchemaError) -> str {
     }
 }
 
-priv fn type_text(kind: engine.value.ColumnType) -> str {
+priv fn need_text(kind: engine.value.ColumnType) -> str {
     match kind {
-        .Integer => "INTEGER"
-        .Real => "REAL"
-        .Text => "TEXT"
+        .Integer => "only takes INTEGER"
+        .Real => "needs a number"
+        .Text => "only takes TEXT"
     }
 }
 
 priv fn tree_text(e: engine.btree.TreeError) -> str {
     match e {
         .Pager(cause) => storage_text(cause)
-        .TooLarge { bytes, max } => "a name or an index entry cannot be larger than $max bytes (this one is $bytes)"
+        .TooLarge { bytes, max } => "a name or an indexed value is too long: its entry takes $bytes bytes, and the limit is $max"
         .InvalidKey(what) => "invalid key: $what"
         .Duplicate => "the key is already there"
     }
