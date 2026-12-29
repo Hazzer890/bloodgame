@@ -37,15 +37,15 @@ priv fn shop() -> engine.catalog.Catalog {
     ] }
 }
 
-/// The plan of `SELECT sql`, which must parse, with `|` between its lines.
-priv fn explained(sql: str) -> str fails { engine.exec.ExecError } {
-    let script = engine.parser.parse("SELECT $sql") ?? []
+/// The plan of the statement `sql`, which must parse, with `|` between its lines.
+priv fn explained_statement(sql: str) -> str fails { engine.exec.ExecError } {
+    let script = engine.parser.parse(sql) ?? []
     assert script.len() == 1
-    match script[0] {
-        .Select(s) => std.text.join(explain(shop(), s)?, "|")
-        _ => "not a SELECT"
-    }
+    std.text.join(explain(shop(), script[0])?, "|")
 }
+
+/// The plan of `SELECT sql`.
+priv fn explained(sql: str) -> str fails { engine.exec.ExecError } { explained_statement("SELECT $sql")? }
 
 priv fn assert_plans(cases: [(str, str)]) needs { std.test.Asserts } fails { engine.exec.ExecError } {
     for (sql, want) in cases { std.test.assert_eq(sql, explained(sql)?, want) }
@@ -131,4 +131,41 @@ test "a plan is refused as its query would be" {
     assert (try explained("* FROM nope")) is .Err(engine.exec.ExecError.Schema(.NoSuchTable("nope")))
     assert (try explained("* FROM orders WHERE COUNT(*) > 1")) is .Err(engine.exec.ExecError.Misuse(_))
     assert (try explained("* FROM orders LIMIT 'a'")) is .Err(engine.exec.ExecError.Misuse(_))
+}
+
+test "UPDATE and DELETE find rows as a SELECT does" {
+    for rest in ["", " WHERE id = 3", " WHERE customer = 3 AND total > 1", " WHERE 3 < total", " WHERE id + 1 = 3"] {
+        let want = explained("* FROM orders$rest")?
+        std.test.assert_eq(rest, explained_statement("DELETE FROM orders$rest")?, want)
+        std.test.assert_eq(rest, explained_statement("UPDATE orders SET customer = customer + 1$rest")?, want)
+    }
+}
+
+test "UPDATE is checked when planned" {
+    assert (try explained_statement("UPDATE nope SET id = 1")) is .Err(engine.exec.ExecError.Schema(.NoSuchTable("nope")))
+    assert (try explained_statement("UPDATE orders SET nope = 1")) is .Err(engine.exec.ExecError.NoSuchColumn("nope"))
+    assert (try explained_statement("UPDATE orders SET total = nope")) is .Err(engine.exec.ExecError.NoSuchColumn("nope"))
+    assert (try explained_statement("UPDATE orders SET total = 1, id = 2, TOTAL = 3")) is .Err(engine.exec.ExecError.Misuse(_))
+    assert (try explained_statement("UPDATE orders SET total = SUM(id)")) is .Err(engine.exec.ExecError.Misuse(_))
+    assert (try explained_statement("UPDATE orders SET total = 'a'")) is .Err(engine.exec.ExecError.Schema(.TypeMismatch { column: "total", want: .Real }))
+    assert (try explained_statement("UPDATE orders SET customer = total")) is .Err(engine.exec.ExecError.Schema(.TypeMismatch { column: "customer", want: .Integer }))
+    assert (try explained_statement("UPDATE orders SET id = 1 WHERE id = 'a'")) is .Err(engine.exec.ExecError.Misuse(_))
+    assert (try explained_statement("DELETE FROM orders WHERE 'a'")) is .Err(engine.exec.ExecError.Misuse(_))
+    assert explained_statement("UPDATE orders SET total = customer, customer = NULL")? == "SCAN orders"
+}
+
+test "other statements explain as their kind" {
+    for (sql, want) in [
+        ("CREATE TABLE t (a TEXT)", "CREATE TABLE")
+        ("DROP TABLE orders", "DROP TABLE")
+        ("CREATE INDEX i ON orders (id)", "CREATE INDEX")
+        ("DROP INDEX i", "DROP INDEX")
+        ("INSERT INTO notes VALUES ('a')", "INSERT")
+        ("BEGIN", "BEGIN")
+        ("COMMIT", "COMMIT")
+        ("ROLLBACK", "ROLLBACK")
+    ] {
+        std.test.assert_eq(sql, explained_statement(sql)?, want)
+        std.test.assert_eq(sql, explained_statement("EXPLAIN $sql")?, want)
+    }
 }

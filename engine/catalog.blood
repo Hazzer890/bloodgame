@@ -57,9 +57,9 @@ pub struct Index {
 ///
 /// Every change to the schema or to a row needs an open transaction, which the caller begins and
 /// ends. A change that fails with `SchemaError.Tree` may be half done, with an index out of step with
-/// its table, so roll the transaction back. Any other failure has changed nothing.
+/// its table, so undo it or roll the transaction back. Any other failure has changed nothing.
 ///
-/// A rollback does not reach this copy of the schema. After one, replace it with a new
+/// Neither an undo nor a rollback reaches this copy of the schema. After one, replace it with a new
 /// [[Catalog.load]].
 pub struct Catalog { pub tables: Vec<Table> }
 
@@ -85,7 +85,7 @@ pub enum SchemaError {
     BadSchema { why: str }
     /// The row, or its entry in an index, is over [[engine.btree.MAX_ENTRY]] bytes, key and value together.
     TooLarge { table: str, bytes: u64, max: u64 }
-    /// The row has more or fewer values than the table has columns.
+    /// The row has more or fewer values than the table has columns, or than the statement names.
     ColumnCount { table: str, want: u64, got: u64 }
     TypeMismatch { column: str, want: engine.value.ColumnType }
     /// `Null` was given for a `NOT NULL` column.

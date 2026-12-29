@@ -45,6 +45,11 @@ pub struct Scope {
     pub aggregates: Option<Vec<Aggregate>> = .None
 }
 
+/// Adds the columns of `t`, which the query calls `called`.
+pub fn Scope.add_table(mut s: Scope, called: str, t: engine.catalog.Table) {
+    for column in t.columns { s.columns.push(ScopeColumn { table: called.clone(), name: column.name.clone(), kind: column.kind }) }
+}
+
 /// Resolves the names in `e` and checks its types. `Null` fits everywhere. After a failure `aggregates`
 /// may be incomplete.
 pub fn Scope.bind(mut s: Scope, e: engine.ast.Expr) -> Expr fails { engine.exec.ExecError } {
@@ -57,6 +62,15 @@ pub fn Scope.bind(mut s: Scope, e: engine.ast.Expr) -> Expr fails { engine.exec.
 pub fn Scope.bind_condition(mut s: Scope, e: engine.ast.Expr) -> Expr fails { engine.exec.ExecError } {
     let bound = s.resolve(e)?
     let _ = truth(s.sample(bound)?)?
+    bound
+}
+
+/// [[Scope.bind]] for an expression whose value goes into `column`, so it must be of a type that fits there.
+pub fn Scope.bind_value(mut s: Scope, e: engine.ast.Expr, column: engine.catalog.Column) -> Expr fails { engine.exec.ExecError } {
+    let bound = s.resolve(e)?
+    let _ = engine.value.coerce(s.sample(bound)?, column.kind) catch {
+        _ => fail .Schema(.TypeMismatch { column: column.name.clone(), want: column.kind })
+    }
     bound
 }
 

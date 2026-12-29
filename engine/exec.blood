@@ -1,7 +1,11 @@
-/// Runs statements against the catalog's trees.
+/// Runs the statements that read and write rows, against the catalog's trees.
 ///
 /// A `SELECT` pulls one joined row at a time, so a scan or a join takes no more memory than one row.
 /// Grouping keeps one row per group, and sorting keeps every row of the result.
+///
+/// `UPDATE` and `DELETE` find all their rows before they change the first. A scan breaks if its tree
+/// changes, and could also meet a row again where the update moved it to. Every write needs an open
+/// transaction, and one that fails may have changed some rows already, so its caller must undo it.
 namespace engine.exec
 
 /// Why a statement could not run.
@@ -31,6 +35,8 @@ pub struct Rows {
 priv struct Source {
     /// The values of the tables that have a reader. The rest of the row is not read yet.
     row: Vec<engine.value.Value> = []
+    /// The row id in the innermost table.
+    row_id: i64 = 0
     /// One per table, down to the innermost that has been reached.
     readers: Vec<Reader> = []
     is_started: bool = false
@@ -98,6 +104,64 @@ pub fn select(c: engine.catalog.Catalog, mut p: engine.pager.Pager, s: engine.as
     Rows { columns: [output.name.clone() for output in plan.outputs], rows }
 }
 
+/// Runs an `INSERT` and returns the number of rows. A column that is not in `columns` gets `Null`. In the
+/// primary key that means the next row id.
+pub fn insert(c: engine.catalog.Catalog, mut p: engine.pager.Pager, table: str, columns: [str], rows: [Vec<engine.ast.Expr>]) -> u64 needs { engine.disk.Disk } fails { ExecError } {
+    let t = c.require_table(table) catch { e => fail .Schema(e) }
+    let targets = if columns.is_empty() { [i for i in 0..t.columns.len()] } else { engine.plan.find_columns(t, columns)? }
+    let scope = engine.eval.Scope {}
+    for given in rows {
+        if given.len() != targets.len() { fail .Schema(.ColumnCount { table: t.name.clone(), want: targets.len(), got: given.len() }) }
+        let row = Vec.filled(t.columns.len(), engine.value.Value.Null)
+        for i in 0..given.len() { row[targets[i]] = scope.bind_value(given[i], t.columns[targets[i]])?.eval([])? }
+        let _ = c.insert_row(mut p, table, move row) catch { e => fail .Schema(e) }
+    }
+    rows.len()
+}
+
+/// Runs an `UPDATE` and returns how many rows matched, whether or not their values changed.
+///
+/// Rows with a new primary key are all taken out before any is put back. So `id = id + 1` works on
+/// neighbouring rows, and only a key that is still taken at the end fails `DuplicateKey`.
+pub fn update(c: engine.catalog.Catalog, mut p: engine.pager.Pager, table: str, sets: [engine.ast.Assignment], filter: Option<engine.ast.Expr>) -> u64 needs { engine.disk.Disk } fails { ExecError } {
+    let plan = engine.plan.build_update(c, table, sets, filter)?
+    let changed: Vec<(i64, Vec<engine.value.Value>)> = []
+    let source = Source {}
+    while source.next(plan.rows, mut p)? {
+        let row = source.row.clone()
+        for set in plan.sets { row[set.column] = set.value.eval(source.row)? }
+        changed.push((source.row_id, move row))
+    }
+    let count = changed.len()
+    let t = plan.rows.steps[0].table
+    let key = t.primary_key()
+    let moved: Vec<Vec<engine.value.Value>> = []
+    try {
+        for (id, row) in move changed {
+            if key is .Some(at) && row[at] != .Int(id) {
+                // To `insert_row` this would mean the next row id.
+                if row[at] is .Null { fail engine.catalog.SchemaError.NotNull(t.columns[at].name.clone()) }
+                c.delete_row(mut p, table, id)?
+                moved.push(move row)
+            } else {
+                c.update_row(mut p, table, id, move row)?
+            }
+        }
+        for row in move moved { let _ = c.insert_row(mut p, table, move row)? }
+    } catch { e => fail .Schema(e) }
+    count
+}
+
+/// Runs a `DELETE` and returns the number of rows.
+pub fn delete(c: engine.catalog.Catalog, mut p: engine.pager.Pager, table: str, filter: Option<engine.ast.Expr>) -> u64 needs { engine.disk.Disk } fails { ExecError } {
+    let plan = engine.plan.build_matching(c, table, filter)?
+    let ids: Vec<i64> = []
+    let source = Source {}
+    while source.next(plan, mut p)? { ids.push(source.row_id) }
+    for id in ids { c.delete_row(mut p, table, id) catch { e => fail .Schema(e) } }
+    ids.len()
+}
+
 priv fn evaluate(plan: engine.plan.Plan, row: [engine.value.Value]) -> Found fails { ExecError } {
     Found {
         sort_key: [key.e.eval(row)? for key in plan.order]
@@ -142,18 +206,24 @@ priv fn Source.advance(mut s: Source, step: engine.plan.Step, mut p: engine.page
             s.readers.truncate(last)
             return false
         }
-        if s.readers[last].index is .Some(index) { read_indexed(step.table, index, mut p, s.key, mut s.data)? }
+        s.row_id = if s.readers[last].index is .Some(index) {
+            read_indexed(step.table, index, mut p, s.key, mut s.data)?
+        } else {
+            engine.btree.decode_row_id(s.key) catch { e => fail damaged(step.table.tree, e.what) }
+        }
         s.row.append_move(step.table.decode_row(s.data)?)
     } catch { e => fail .Schema(.Tree(e)) }
     all_hold(step.on, s.row)?
 }
 
-/// Reads the row that an index entry points to.
-priv fn read_indexed(t: engine.catalog.Table, index: engine.btree.Tree, mut p: engine.pager.Pager, entry: [u8], mut out: std.bytes.Bytes) needs { engine.disk.Disk } fails { engine.btree.TreeError } {
+/// Reads the row that an index entry points to, and returns its row id.
+priv fn read_indexed(t: engine.catalog.Table, index: engine.btree.Tree, mut p: engine.pager.Pager, entry: [u8], mut out: std.bytes.Bytes) -> i64 needs { engine.disk.Disk } fails { engine.btree.TreeError } {
     let fields = engine.record.decode(entry) ?? []
-    if fields.len() == 2 && fields[1] is .Int(id) && t.tree.get(mut p, engine.btree.encode_row_id(id), mut out)? { return }
-    fail .Pager(.Corrupt { page: index.root.n, what: "index entry has no row" })
+    if fields.len() == 2 && fields[1] is .Int(id) && t.tree.get(mut p, engine.btree.encode_row_id(id), mut out)? { return id }
+    fail damaged(index, "index entry has no row")
 }
+
+priv fn damaged(tree: engine.btree.Tree, what: str) -> engine.btree.TreeError { .Pager(.Corrupt { page: tree.root.n, what: what.clone() }) }
 
 /// Starts on the rows of a table that may go with `row`. `.None` means that there are none.
 ///

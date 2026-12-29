@@ -1,5 +1,5 @@
-/// Decides how a `SELECT` runs: which tree finds the rows of each table, and what happens to the rows
-/// after that. [[engine.exec]] carries a [[Plan]] out, and [[explain]] shows it.
+/// Decides how a statement runs: which tree finds the rows of each table, and what happens to the rows
+/// after that. [[engine.exec]] carries a [[Plan]] or an [[Update]] out, and [[explain]] shows it.
 ///
 /// Every row has one layout. The columns of the tables come first, in the order the query names the
 /// tables, and in a grouped query the results of the aggregates follow. The slots of all expressions
@@ -50,6 +50,21 @@ pub struct Search {
     pub op: engine.ast.BinaryOp
     /// Reads nothing but the columns of the tables before this one, so for the first it is constant.
     pub key: engine.eval.Expr
+}
+
+/// An `UPDATE`, checked against the schema and ready to run.
+pub struct Update {
+    /// Finds the rows to change, and has no outputs.
+    pub rows: Plan
+    pub sets: Vec<Set>
+}
+
+/// A new value for a column.
+pub struct Set {
+    /// The position in `Table.columns`.
+    pub column: u64
+    /// Reads the row as it was before the statement.
+    pub value: engine.eval.Expr
 }
 
 /// Turning rows into groups. Rows whose `keys` are equal make one group, and no keys make one group of
@@ -122,7 +137,39 @@ pub fn build(c: engine.catalog.Catalog, s: engine.ast.Select) -> Plan fails { en
     }
 }
 
-/// The plan of a `SELECT` as text, one line per step:
+/// Plans how an `UPDATE` or a `DELETE` finds its rows, which is how a `SELECT` with the same `WHERE` does.
+pub fn build_matching(c: engine.catalog.Catalog, table: str, filter: Option<engine.ast.Expr>) -> Plan fails { engine.exec.ExecError } {
+    build(c, engine.ast.Select { items: [], from: .Some(engine.ast.TableRef { name: table.clone() }), filter: filter.clone() })?
+}
+
+/// Plans an `UPDATE`. Every column must be set only once, to a value of a type that fits it.
+pub fn build_update(c: engine.catalog.Catalog, table: str, sets: [engine.ast.Assignment], filter: Option<engine.ast.Expr>) -> Update fails { engine.exec.ExecError } {
+    let rows = build_matching(c, table, filter)?
+    let t = rows.steps[0].table
+    let scope = engine.eval.Scope {}
+    scope.add_table(table, t)
+    let columns = find_columns(t, [set.column.clone() for set in sets])?
+    let planned = []
+    for i in 0..sets.len() {
+        planned.push(Set { column: columns[i], value: scope.bind_value(sets[i].value, t.columns[columns[i]])? })
+    }
+    Update { rows, sets: planned }
+}
+
+/// The positions of the columns that a statement writes to. Each may be named only once.
+pub fn find_columns(t: engine.catalog.Table, names: [str]) -> Vec<u64> fails { engine.exec.ExecError } {
+    let found = []
+    for name in names {
+        let at = t.column(name) ?? fail .NoSuchColumn(name.clone())
+        if found.contains(at) { fail .Misuse("column $name is given twice") }
+        found.push(at)
+    }
+    found
+}
+
+/// How a statement runs, as text. An `UPDATE` or a `DELETE` gives the lines of a `SELECT` with the same
+/// `WHERE`, and any other statement but a `SELECT` gives its kind, such as `INSERT`. A `SELECT` gives one
+/// line per step:
 ///
 /// ```text
 /// plan   = { table } [ "FILTER" ] [ "GROUP" ] [ "SORT" ] [ "LIMIT" ]
@@ -141,8 +188,25 @@ pub fn build(c: engine.catalog.Catalog, s: engine.ast.Select) -> Plan fails { en
 /// if there is a `GROUP BY` or an aggregate, `SORT` if there is an `ORDER BY`, and `LIMIT` if a limit or
 /// an offset can leave out rows. The `ON` of a join is checked while its table is read, so it has no
 /// line. A query without a table has no table line, and may have no lines at all.
-pub fn explain(c: engine.catalog.Catalog, s: engine.ast.Select) -> Vec<str> fails { engine.exec.ExecError } {
-    let plan = build(c, s)?
+pub fn explain(c: engine.catalog.Catalog, s: engine.ast.Statement) -> Vec<str> fails { engine.exec.ExecError } {
+    match s {
+        .Select(select) => build(c, select)?.describe()
+        .Update { table, sets, filter } => build_update(c, table, sets, filter)?.rows.describe()
+        .Delete { table, filter } => build_matching(c, table, filter)?.describe()
+        .Explain(inner) => explain(c, inner.view())?
+        .Insert { .. } => ["INSERT"]
+        .CreateTable { .. } => ["CREATE TABLE"]
+        .DropTable(_) => ["DROP TABLE"]
+        .CreateIndex { .. } => ["CREATE INDEX"]
+        .DropIndex(_) => ["DROP INDEX"]
+        .Begin => ["BEGIN"]
+        .Commit => ["COMMIT"]
+        .Rollback => ["ROLLBACK"]
+    }
+}
+
+/// The lines of [[explain]] for a `SELECT`.
+priv fn Plan.describe(plan: Plan) -> Vec<str> {
     let lines = []
     for i in 0..plan.steps.len() { lines.push("${std.text.repeat("  ", i)}${plan.steps[i].describe()}") }
     // The first search answers one term of the filter.
@@ -169,7 +233,7 @@ priv fn add_table(mut scope: engine.eval.Scope, c: engine.catalog.Catalog, t: en
     let table = c.require_table(t.name) catch { e => fail .Schema(e) }
     let start = scope.columns.len()
     let called = if t.alias is .Some(alias) { alias.clone() } else { t.name.clone() }
-    for column in table.columns { scope.columns.push(engine.eval.ScopeColumn { table: called.clone(), name: column.name.clone(), kind: column.kind }) }
+    scope.add_table(called, table)
     Step { table: table.to_owned(), start, on: [] }
 }
 
