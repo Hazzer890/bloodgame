@@ -238,6 +238,11 @@ test ".help names the row size limit" {
     }
 }
 
+test "--help names both files, .help and the row size limit" {
+    let help = cli.help(usage(), cli.ROOT_CMD, .Long)
+    for part in ["-wal", ".help", " ${engine.btree.MAX_ENTRY} bytes", "--csv"] { assert help.contains(part) }
+}
+
 test "arguments" {
     let args = cli.parse<Args>(["shop.db", "SELECT 1", "--csv"])?
     assert args.db == "shop.db" && args.sql == .Some("SELECT 1") && args.file == .None && args.csv

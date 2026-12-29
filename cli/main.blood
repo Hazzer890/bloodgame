@@ -4,7 +4,8 @@
 /// input and output with `needs`. [[main]] is the one place that plugs in the real disk and terminal.
 namespace bloodgame
 
-/// The release this client reports.
+/// The release this client reports. Blood does not give a program its package's version, so this repeats
+/// the one in `package.blood`.
 pub const VERSION: str = "0.1.0"
 
 priv const PROMPT: str = "bloodgame> "
@@ -12,19 +13,6 @@ priv const CONTINUED: str = "      ...> "
 
 /// Runs SQL on a database file, from the command line, a script or a prompt.
 @derive(cli.Command)
-@cli.Command(after_help: """
-    Without SQL or --file, statements come from standard input, and a terminal gets a prompt.
-    Piped input goes on after an error. SQL and --file stop at the first one, and are parsed in
-    full first, so a syntax error anywhere means that nothing ran. Each rolls back a transaction
-    that is still open at the end.
-
-    Put -- before SQL that starts with a dash. In CSV, NULL and empty text are both an empty field.
-
-    Exit codes:
-      0  success, or the end of a session at a terminal
-      1  an error in the SQL or the storage, or a transaction left open
-      2  arguments that make no sense
-    """)
 pub struct Args {
     @cli.Command(positional: true, help: "The database file, created if there is none")
     pub db: str
@@ -39,13 +27,39 @@ pub struct Args {
 /// Exits with the code of [[run]], or with 2 if the arguments make no sense.
 pub fn main() -> u8 {
     provide { std.sys.Host, engine.disk.Disk.Live } {
-        cli.run_as<Args>("bloodgame", "bloodgame $VERSION") { args =>
-            try { run(args.db, script(args)?, args.csv) } catch {
-                std.sys.IoError { path, kind } => report("cannot read $path: ${kind.message()}")
-                std.Malformed { .. } => report("the script is not UTF-8 text")
-            }
+        try {
+            let args = cli.Command.decode<Args>(cli.match_env_bytes(usage())?, cli.ROOT_CMD)?
+            run(args.db, script(args)?, args.csv)
+        } catch {
+            std.sys.IoError { path, kind } => report("cannot read $path: ${kind.message()}")
+            std.Malformed { .. } => report("the script is not UTF-8 text")
+            u => cli.report(u)
         }
     }
+}
+
+/// What `--help` and `--version` print. The text at the end is here and not in an attribute of [[Args]],
+/// which could not take the row limit from the engine.
+priv fn usage() -> cli.Spec {
+    let s = cli.root("bloodgame", cli.Command.header<Args>().about.clone())
+    cli.Command.spec<Args>(mut s, cli.ROOT_CMD)
+    cli.with_after_help(cli.with_version(move s, "bloodgame $VERSION"), """
+        The database is two files: the one named here and its log, which has the same name with -wal
+        after it. The log may hold changes that the file lacks, so copy, move or delete them together.
+        A row can take up to ${engine.btree.MAX_ENTRY} bytes.
+
+        Without SQL or --file, statements come from standard input, and a terminal gets a prompt, where
+        .help lists the SQL and the commands. Piped input goes on after an error. SQL and --file stop at
+        the first one, and are parsed in full first, so a syntax error anywhere means that nothing ran.
+        Each rolls back a transaction that is still open at the end.
+
+        Put -- before SQL that starts with a dash. In CSV, NULL and empty text are both an empty field.
+
+        Exit codes:
+          0  success, or the end of a session at a terminal
+          1  an error in the SQL or the storage, or a transaction left open
+          2  arguments that make no sense
+        """)
 }
 
 /// The SQL that `args` give or point to, or `.None` for the prompt.
