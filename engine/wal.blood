@@ -53,7 +53,7 @@ pub fn Wal.open(path: str, create: bool) -> Wal needs { engine.disk.Disk } fails
 }
 
 /// Closes the file. Committed frames stay for the next `open`.
-pub fn Wal.close(log: Wal) needs { engine.disk.Disk } { engine.disk.Disk.close(log.file) }
+pub fn Wal.close(move log: Wal) needs { engine.disk.Disk } { engine.disk.Disk.close(log.file) }
 
 /// How many committed frames the log holds.
 pub fn Wal.len(log: Wal) -> u64 { log.committed }
