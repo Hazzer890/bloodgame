@@ -7,3 +7,5 @@
 *.o
 *.obj
 /bloodgame
+/docs/superpowers/
+/.superpowers/
