@@ -1,0 +1,89 @@
+namespace engine.record
+
+/// A value from a small pool weighted to edge cases, so that independent draws often tie.
+priv fn draw_value(mut t: std.Tape) -> engine.value.Value {
+    match t.pick(12) {
+        0 => .Null
+        1 => .Int(std.i64.MIN)
+        2 => .Int(std.i64.MAX)
+        3 => .Int(t.int_span(-2, 2))
+        4 => .Int(t.draw<i64>())
+        5 => .Real(t.int_span(-4, 4).to_f64() / 2.0)
+        6 => .Real(9223372036854775808.0)
+        7 => .Real(std.f64.NEG_INFINITY)
+        8 => .Text("")
+        9 => .Text("héllo, 日本 🩸")
+        10 => .Text(t.ascii(2))
+        _ => .Text(t.utf8(40))
+    }
+}
+
+priv fn encoded(row: [engine.value.Value]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    encode(row, mut out)
+    out
+}
+
+/// What `compare_encoded` must answer, worked out from the decoded rows.
+priv fn compare_rows(a: [engine.value.Value], b: [engine.value.Value]) -> Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        let order = engine.value.compare(a[i], b[i])
+        if order != .Equal { return order }
+    }
+    a.len().cmp(b.len())
+}
+
+test "record round-trips" (seed: u64, mut t: std.Tape) {
+    for _ in 0..20 {
+        let row = t.vec(20) { mut t => draw_value(mut t) }
+        assert decode(encoded(row))? == row
+    }
+}
+
+test "encode appends to what out already holds" {
+    let out = std.bytes.Bytes.new()
+    encode([.Int(1)], mut out)
+    encode([.Text("a")], mut out)
+    assert decode(out)? == [.Int(1), .Text("a")]
+}
+
+test "compare_encoded agrees with compare" (seed: u64, mut t: std.Tape) {
+    for _ in 0..50 {
+        let a = t.vec(3) { mut t => draw_value(mut t) }
+        let b = a.clone()
+        a.append_move(t.vec(2) { mut t => draw_value(mut t) })
+        b.append_move(t.vec(2) { mut t => draw_value(mut t) })
+        assert compare_encoded(encoded(a), encoded(b))? == compare_rows(a, b)
+        assert compare_encoded(encoded(b), encoded(a))? == compare_rows(b, a)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn compare_without_heap(a: [u8], b: [u8]) -> Ordering fails { Corrupt } { compare_encoded(a, b)? }
+
+test "compare_encoded does not allocate" {
+    let long = "a text too long to be stored inline in a str"
+    let a = encoded([.Null, .Int(1), .Real(1.5), .Text(long.clone()), .Int(1)])
+    let b = encoded([.Null, .Int(1), .Real(1.5), .Text(long.clone()), .Int(2)])
+    assert compare_without_heap(a, b)? == .Less
+}
+
+test "decode rejects truncated input" (seed: u64, mut t: std.Tape) {
+    let row = t.vec(8) { mut t => draw_value(mut t) }
+    let bytes = encoded(row)
+    for len in 0..bytes.len() {
+        if (try decode(bytes.view_range(0, len))) is .Ok(shorter) {
+            assert shorter.len() < row.len()
+            assert shorter == row.slice(0, shorter.len())
+        }
+    }
+    let cut = encoded([.Text("abc")])
+    assert (try decode(cut.view_range(0, cut.len() - 1))) is .Err(_)
+    assert (try compare_encoded(cut.view_range(0, cut.len() - 1), cut)) is .Err(_)
+}
+
+test "decode rejects bytes that are not a record" {
+    assert (try decode(b"\xff")) is .Err(_)
+    assert (try decode(b"\x03\xff\xff\xff\xff\xff\xff\xff\xffabc")) is .Err(_)
+    assert (try decode(b"\x03\x01\0\0\0\0\0\0\0\xff")) is .Err(_)
+}

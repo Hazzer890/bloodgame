@@ -1,0 +1,69 @@
+namespace engine.value
+
+/// Asserts that every value sorts strictly before all the values after it.
+priv fn assert_ascending(values: [Value]) {
+    for i in 0..values.len() {
+        assert compare(values[i], values[i]) == .Equal
+        for j in i + 1..values.len() {
+            assert compare(values[i], values[j]) == .Less
+            assert compare(values[j], values[i]) == .Greater
+        }
+    }
+}
+
+test "compare orders Null, numbers, Text" {
+    assert_ascending([.Null, .Int(-5), .Real(-4.5), .Int(0), .Real(0.5), .Text(""), .Text("a")])
+}
+
+test "compare Int and Real equal" {
+    assert compare(.Int(2), .Real(2.0)) == .Equal
+    assert compare(.Real(2.0), .Int(2)) == .Equal
+    assert compare(.Int(0), .Real(-0.0)) == .Equal
+    assert compare(.Int(std.i64.MIN), .Real(-9223372036854775808.0)) == .Equal
+}
+
+test "compare Int and Real exactly where f64 runs out of digits" {
+    assert_ascending([.Int(9007199254740991), .Real(9007199254740992.0), .Int(9007199254740993)])
+    assert_ascending([.Int(-9007199254740993), .Real(-9007199254740992.0), .Int(-9007199254740991)])
+}
+
+test "compare places reals beyond the i64 range outside every Int" {
+    assert_ascending([
+        .Real(std.f64.NEG_INFINITY)
+        .Real(-1.0e300)
+        .Int(std.i64.MIN)
+        .Int(std.i64.MAX)
+        .Real(9223372036854775808.0)
+        .Real(std.f64.INFINITY)
+        .Real(std.f64.NAN)
+        .Text("")
+    ])
+}
+
+test "compare orders Text by bytes" {
+    assert_ascending([.Text("B"), .Text("a"), .Text("ab"), .Text("z"), .Text("é"), .Text("日本")])
+}
+
+test "coerce rejects Text into Integer" {
+    assert (try coerce(.Text("1"), .Integer)) == .Err(TypeMismatch { want: .Integer, got: "TEXT" })
+}
+
+test "coerce rejects every other mismatch" {
+    assert (try coerce(.Real(2.0), .Integer)) == .Err(TypeMismatch { want: .Integer, got: "REAL" })
+    assert (try coerce(.Text("1.5"), .Real)) == .Err(TypeMismatch { want: .Real, got: "TEXT" })
+    assert (try coerce(.Int(1), .Text)) == .Err(TypeMismatch { want: .Text, got: "INTEGER" })
+    assert (try coerce(.Real(1.5), .Text)) == .Err(TypeMismatch { want: .Text, got: "REAL" })
+}
+
+test "coerce turns Int into Real" {
+    assert coerce(.Int(3), .Real)? == .Real(3.0)
+}
+
+test "coerce passes Null and matching values through" {
+    for to in [ColumnType.Integer, .Real, .Text] {
+        assert coerce(.Null, to)? == .Null
+    }
+    assert coerce(.Int(3), .Integer)? == .Int(3)
+    assert coerce(.Real(1.5), .Real)? == .Real(1.5)
+    assert coerce(.Text("a"), .Text)? == .Text("a")
+}

@@ -1,0 +1,89 @@
+/// Rows and index keys as bytes. A record is its fields back to back, with no header or count:
+///
+/// | Value  | Tag byte | Payload                                                |
+/// |--------|----------|--------------------------------------------------------|
+/// | `Null` | 0        | none                                                   |
+/// | `Int`  | 1        | the `i64`, 8 bytes little-endian                       |
+/// | `Real` | 2        | the bits of the `f64`, 8 bytes little-endian           |
+/// | `Text` | 3        | length in bytes as a little-endian `u64`, then UTF-8   |
+namespace engine.record
+
+priv const NULL_TAG: u8 = 0
+priv const INT_TAG: u8 = 1
+priv const REAL_TAG: u8 = 2
+priv const TEXT_TAG: u8 = 3
+
+/// Bytes that are not a record.
+@derive(Eq, Show)
+pub struct Corrupt { pub what: str }
+
+/// Appends the encoding of `row` to `out`.
+pub fn encode(row: [engine.value.Value], mut out: std.bytes.Bytes) {
+    for value in row {
+        match value {
+            .Null => out.push_byte(NULL_TAG)
+            .Int(i) => {
+                out.push_byte(INT_TAG)
+                out.push_u64_le(i.to_u64())
+            }
+            .Real(r) => {
+                out.push_byte(REAL_TAG)
+                out.push_u64_le(r.to_bits())
+            }
+            .Text(s) => {
+                out.push_byte(TEXT_TAG)
+                out.push_u64_le(s.len())
+                out.push_str(s)
+            }
+        }
+    }
+}
+
+/// Reads back every value of an encoded row.
+pub fn decode(data: [u8]) -> Vec<engine.value.Value> fails { Corrupt } {
+    let row = []
+    let fields = std.bytes.Reader.new(data)
+    while next_field(mut fields)? is .Some(field) {
+        row.push(match field {
+            .Null => .Null
+            .Int(i) => .Int(i)
+            .Real(r) => .Real(r)
+            .Text(s) => .Text(std.text.from_utf8_slice(s) catch { _ => fail Corrupt { what: "text is not UTF-8" } })
+        })
+    }
+    row
+}
+
+/// Orders two encoded rows by their first differing field, as [[engine.value.compare]] does. A row
+/// sorts before any longer row it begins. Never allocates, and reads no further than the first
+/// difference, so damage past it or inside a text goes unnoticed here.
+pub fn compare_encoded(a: [u8], b: [u8]) -> Ordering fails { Corrupt } {
+    let left = std.bytes.Reader.new(a)
+    let right = std.bytes.Reader.new(b)
+    loop {
+        match (next_field(mut left)?, next_field(mut right)?) {
+            (.Some(x), .Some(y)) => {
+                let order = engine.value.compare_views(x, y)
+                if order != .Equal { return order }
+            }
+            (.Some(_), .None) => return .Greater
+            (.None, .Some(_)) => return .Less
+            (.None, .None) => return .Equal
+        }
+    }
+}
+
+/// Reads one field, or `.None` at the end of the record.
+priv fn next_field(mut fields: std.bytes.Reader) -> Option<engine.value.Value.View> fails { Corrupt } {
+    let .Some(tag) = fields.u8() else { return .None }
+    match tag {
+        NULL_TAG => .Some(.Null)
+        INT_TAG => .Some(.Int(fields.i64_le() ?? fail Corrupt { what: "value is cut short" }))
+        REAL_TAG => .Some(.Real(std.f64.from_bits(fields.u64_le() ?? fail Corrupt { what: "value is cut short" })))
+        TEXT_TAG => {
+            let len = fields.u64_le() ?? fail Corrupt { what: "value is cut short" }
+            .Some(.Text(fields.take(len) ?? fail Corrupt { what: "value is cut short" }))
+        }
+        _ => fail Corrupt { what: "unknown value tag" }
+    }
+}

@@ -1,0 +1,77 @@
+namespace engine.value
+
+/// One SQL value. `==` tells `Int(2)` from `Real(2.0)`. SQL comparison is [[compare]].
+@derive(Eq, Show)
+pub enum Value { Null, Int(i64), Real(f64), Text(str) }
+
+/// The declared type of a column.
+@derive(Copy, Eq, Show)
+pub enum ColumnType { Integer, Real, Text }
+
+/// A value that does not fit the type of its column.
+@derive(Eq, Show)
+pub struct TypeMismatch {
+    pub want: ColumnType
+    /// The SQL name of the type that was offered.
+    pub got: str
+}
+
+/// A `Value` that borrows its text, so encoded values can be compared where they lie. The text need
+/// not be valid UTF-8.
+@derive(Copy)
+pub enum Value.View { Null, Int(i64), Real(f64), Text([u8]) }
+
+/// Lends `v` as a `Value.View`.
+priv fn Value.as_view(v: Value) -> Value.View {
+    match v {
+        .Null => .Null
+        .Int(i) => .Int(i)
+        .Real(r) => .Real(r)
+        .Text(s) => .Text(s)
+    }
+}
+
+/// The order of SQL values: `Null`, then numbers, then `Text`. `Int` and `Real` compare by exact
+/// numeric value, with NaN after every other number. `Text` compares by bytes.
+pub fn compare(a: Value, b: Value) -> Ordering { compare_views(a.as_view(), b.as_view()) }
+
+/// [[compare]] for borrowed values.
+pub fn compare_views(a: Value.View, b: Value.View) -> Ordering {
+    match (a, b) {
+        (.Int(x), .Int(y)) => x.cmp(y)
+        (.Real(x), .Real(y)) => x.cmp(y)
+        (.Int(x), .Real(y)) => compare_int_real(x, y)
+        (.Real(x), .Int(y)) => compare_int_real(y, x).reverse()
+        (.Text(x), .Text(y)) => std.bytes.cmp(x, y)
+        _ => class(a).cmp(class(b))
+    }
+}
+
+/// Where the type of `v` sorts among the others. Both kinds of number share a place.
+priv fn class(v: Value.View) -> u8 {
+    match v {
+        .Null => 0
+        .Int(_) | .Real(_) => 1
+        .Text(_) => 2
+    }
+}
+
+/// Compares as integers first. Converting `i` to a real would round it past 2^53, and an order
+/// that calls neighbouring integers equal to the same real cannot keep a B+tree sorted.
+priv fn compare_int_real(i: i64, r: f64) -> Ordering {
+    // 2^63 and up would saturate to `i64.MAX`. NaN takes this branch too.
+    if !(r < 9223372036854775808.0) { return .Less }
+    i.cmp(r.to_i64()).then(i.to_f64().cmp(r))
+}
+
+/// Fits `v` to a column of type `to`. An `Int` becomes a `Real` in a `Real` column, and `Null` fits
+/// every type. Nothing else converts.
+pub fn coerce(move v: Value, to: ColumnType) -> Value fails { TypeMismatch } {
+    match (v.as_view(), to) {
+        (.Null, _) | (.Int(_), .Integer) | (.Real(_), .Real) | (.Text(_), .Text) => v
+        (.Int(i), .Real) => .Real(i.to_f64())
+        (.Int(_), _) => fail TypeMismatch { want: to, got: "INTEGER" }
+        (.Real(_), _) => fail TypeMismatch { want: to, got: "REAL" }
+        (.Text(_), _) => fail TypeMismatch { want: to, got: "TEXT" }
+    }
+}
