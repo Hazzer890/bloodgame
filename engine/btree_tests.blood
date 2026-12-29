@@ -56,18 +56,48 @@ priv fn wide_key(n: i64) -> std.bytes.Bytes {
     encoded([.Text("${n + 10000}${"x".repeat(970)}"), .Int(n)])
 }
 
+/// The page that cell `i` of interior page `page` points to.
+priv fn child_of(mut p: engine.pager.Pager, page: engine.pager.PageId, i: u64) -> engine.pager.PageId needs { engine.disk.Disk } fails { engine.pager.PagerError } {
+    let bytes = p.read(page)?
+    let cell = load_u16(bytes, slot(i))
+    engine.pager.PageId { n: std.bytes.load_u32_le(bytes, cell + CELL_HEADER_BYTES + load_u16(bytes, cell)) }
+}
+
 /// How many levels `t` has.
 priv fn height(t: Tree, mut p: engine.pager.Pager) -> u64 needs { engine.disk.Disk } fails { engine.pager.PagerError } {
     let page = t.root
     let levels = 1u64
     while p.read(page)?[KIND_AT] == INTERIOR {
-        let bytes = p.read(page)?
-        let cell = std.bytes.load_u16_le(bytes, HEADER_BYTES).to_u64()
-        let key_len = std.bytes.load_u16_le(bytes, cell).to_u64()
-        page = engine.pager.PageId { n: std.bytes.load_u32_le(bytes, cell + CELL_HEADER_BYTES + key_len) }
+        page = child_of(mut p, page, 0)?
         levels += 1
     }
     levels
+}
+
+/// How many pages `t` has.
+priv fn tree_pages(t: Tree, mut p: engine.pager.Pager) -> u32 needs { engine.disk.Disk } fails { engine.pager.PagerError } {
+    let pages: Vec<engine.pager.PageId> = [t.root]
+    let seen = 0u64
+    while seen < pages.len() {
+        let page = pages[seen]
+        let bytes = p.read(page)?
+        if bytes[KIND_AT] == INTERIOR {
+            for i in 0..load_u16(bytes, COUNT_AT) { pages.push(child_of(mut p, page, i)?) }
+        }
+        seen += 1
+    }
+    seen.to_u32()
+}
+
+/// How many pages are free.
+priv fn free_pages(mut p: engine.pager.Pager) -> u32 needs { engine.disk.Disk } fails { engine.pager.PagerError } {
+    let count = 0u32
+    let next = p.header.free_head
+    while next != 0 {
+        next = std.bytes.load_u32_le(p.read(engine.pager.PageId { n: next })?, 0)
+        count += 1
+    }
+    count
 }
 
 test "insert and get 10,000 sequential row ids" {
@@ -146,49 +176,106 @@ test "scan returns keys in order within bounds" {
     }
 }
 
-test "model test against Map" (seed: u64) {
-    provide { engine.disk.Disk.Memory } {
-        let (p, t) = new_tree(.RowId)?
-        let rng = std.rand.seeded(seed)
-        let model: Map<i64, Vec<u8>> = Map.new()
-        let out = std.bytes.Bytes.new()
-        let wrong = 0u64
-        for step in 0u64..2000 {
-            // Swings between mostly inserting and mostly removing, so pages both split and empty.
-            let growing = step / 400 % 2 == 0
-            let id = rng.range_i64(-200, 200)
-            let key = encode_row_id(id)
-            let roll = rng.below(10)
-            if roll < 2 {
-                let found = t.get(mut p, key, mut out)?
-                let agrees = match model.get_view(id) {
-                    .Some(want) => found && out.view_of() == want
-                    .None => !found
-                }
-                if !agrees { wrong += 1 }
-            } else if (roll < 9) == growing {
-                let value = Vec.filled(rng.below(MAX_ENTRY - 7), step.to_u8())
-                let known = model.contains(id)
-                let duplicate = (try t.insert(mut p, key, value)) is .Err(.Duplicate)
-                if duplicate != known { wrong += 1 }
-                if !known { model.insert(id, move value) }
-            } else {
-                let known = model.remove(id) is .Some(_)
-                if t.remove(mut p, key)? != known { wrong += 1 }
-            }
-        }
-        assert wrong == 0
+/// The text that leads the `Record` key of `id`. Its first letters mix up the order of ids, and its
+/// width varies up to about 600 bytes.
+priv fn model_text(id: i64) -> str {
+    let mixed = (id + 1000) * 7919 % 1009
+    "$mixed${"x".repeat((mixed * 31 % 600).to_u64())}"
+}
 
-        let ids = model.keys()
-        ids.sort()
-        let cursor = t.scan(mut p, .None, .None)?
-        let key = std.bytes.Bytes.new()
-        for id in ids {
-            assert cursor.next(mut p, mut key, mut out)?
-            assert decode_row_id(key)? == id
-            assert model.get_view(id) is .Some(want) && out.view_of() == want
+priv fn model_key(kind: KeyKind, id: i64) -> std.bytes.Bytes {
+    match kind {
+        .RowId => std.bytes.Bytes.from_vec(encode_row_id(id).to_vec())
+        .Record => encoded([.Text(model_text(id)), .Int(id)])
+    }
+}
+
+/// Makes 2,000 random calls on a tree and on a `Map`, and fails a check if they ever disagree or a
+/// page is lost. Returns the most levels the tree had.
+priv fn check_against_map(kind: KeyKind, seed: u64) -> u64 needs { engine.disk.Disk } fails { engine.pager.PagerError, TreeError } {
+    let (p, t) = new_tree(kind)?
+    let rng = std.rand.seeded(seed)
+    let model: Map<i64, Vec<u8>> = Map.new()
+    let out = std.bytes.Bytes.new()
+    let wrong = 0u64
+    let tallest = 0u64
+    for step in 0u64..2000 {
+        // Swings between mostly inserting and mostly removing, so pages both split and empty.
+        let growing = step / 400 % 2 == 0
+        let id = rng.range_i64(-200, 200)
+        let key = model_key(kind, id)
+        let roll = rng.below(10)
+        if roll < 2 {
+            let found = t.get(mut p, key, mut out)?
+            let agrees = match model.get_view(id) {
+                .Some(want) => found && out.view_of() == want
+                .None => !found
+            }
+            if !agrees { wrong += 1 }
+        } else if (roll < 9) == growing {
+            let value = Vec.filled(rng.below(MAX_ENTRY - key.len() + 1), step.to_u8())
+            let known = model.contains(id)
+            let duplicate = (try t.insert(mut p, key, value)) is .Err(.Duplicate)
+            if duplicate != known { wrong += 1 }
+            if !known { model.insert(id, move value) }
+        } else {
+            let known = model.remove(id) is .Some(_)
+            if t.remove(mut p, key)? != known { wrong += 1 }
         }
-        assert !cursor.next(mut p, mut key, mut out)?
+        if step % 50 == 0 {
+            tallest = std.num.max(tallest, height(t, mut p)?)
+            if 1 + tree_pages(t, mut p)? + free_pages(mut p)? != p.page_count() { wrong += 1 }
+        }
+    }
+    assert wrong == 0
+
+    let ids = model.keys()
+    match kind {
+        .RowId => ids.sort()
+        .Record => ids.sort_by { a, b => std.bytes.cmp(model_text(a), model_text(b)).then(a.cmp(b)) }
+    }
+    let cursor = t.scan(mut p, .None, .None)?
+    let key = std.bytes.Bytes.new()
+    for id in ids {
+        assert cursor.next(mut p, mut key, mut out)?
+        assert key.view_of() == model_key(kind, id).view_of()
+        assert model.get_view(id) is .Some(want) && out.view_of() == want
+    }
+    assert !cursor.next(mut p, mut key, mut out)?
+
+    p.commit()?
+    p.begin()?
+    t.destroy(mut p)?
+    assert 1 + free_pages(mut p)? == p.page_count()
+    p.rollback()?
+
+    // Empties the interior pages too.
+    p.begin()?
+    for id in ids { assert t.remove(mut p, model_key(kind, id))? }
+    assert tree_pages(t, mut p)? == 1
+    assert 2 + free_pages(mut p)? == p.page_count()
+    tallest
+}
+
+test "model test against Map" (seed: u64) {
+    provide { engine.disk.Disk.Memory } { assert check_against_map(.RowId, seed)? >= 2 }
+}
+
+test "model test against Map with Record keys" (seed: u64) {
+    provide { engine.disk.Disk.Memory } { assert check_against_map(.Record, seed)? >= 3 }
+}
+
+test "descending inserts into a gap share pages" {
+    provide { engine.disk.Disk.Memory } {
+        // Leaves left full by an in-order load, then a gap after the only one, or after one in the middle.
+        for (rows, spacing, top) in [(185i64, 1i64, 1_000_000i64), (1000, 10_000, 1_859_999)] {
+            let (p, t) = new_tree(.RowId)?
+            for n in 1..=rows { t.insert(mut p, encode_row_id(n * spacing), b"8 bytes.")? }
+            for n in 0i64..2000 { t.insert(mut p, encode_row_id(top - n), b"8 bytes.")? }
+            assert p.page_count() < 40
+            p.rollback()?
+            p.close()?
+        }
     }
 }
 
@@ -307,8 +394,10 @@ test "entry over MAX_ENTRY fails TooLarge" {
 
 test "a key may fill the whole entry" {
     provide { engine.disk.Disk.Memory } {
-        let (p, t) = new_tree(.RowId)?
-        let keys = [Vec.filled(MAX_ENTRY, (n * 37 % 61).to_u8()) for n in 0u64..60]
+        let (p, t) = new_tree(.Record)?
+        let width = MAX_ENTRY - encoded([.Text("")]).len() - 2
+        let keys = [encoded([.Text("${n * 37 % 61 + 10}${"x".repeat(width)}")]) for n in 0u64..60]
+        assert keys[0].len() == MAX_ENTRY
         for key in keys { t.insert(mut p, key, b"")? }
         for key in keys { assert t.get(mut p, key, mut std.bytes.Bytes.new())? }
     }
@@ -472,6 +561,36 @@ test "a cell past the end of a page is refused" {
     let page = blank_page(LEAF)
     assert !insert_cell(mut page.slice_mut(0, page.len()), 1, b"k", b"v")
     assert insert_cell(mut page.slice_mut(0, page.len()), 0, b"k", b"v")
+}
+
+test "an empty leaf below the root fails Corrupt" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, t) = new_tree(.RowId)?
+        insert_rows(t, mut p, [i.to_i64() for i in 1u64..=1000])?
+        for i in 0..load_u16(p.read(t.root)?, COUNT_AT) {
+            let leaf = child_of(mut p, t.root, i)?
+            store_page(mut p, leaf, blank_page(LEAF))?
+        }
+        assert (try scan_rows(t, mut p, .None, .None)) is .Err(.Pager(.Corrupt { .. }))
+        assert (try t.last_row_id(mut p)) is .Err(.Pager(.Corrupt { .. }))
+        assert (try t.get(mut p, encode_row_id(1), mut std.bytes.Bytes.new())) is .Err(.Pager(.Corrupt { .. }))
+    }
+}
+
+test "insert refuses a key of the wrong kind" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, records) = new_tree(.Record)?
+        let rows = Tree.create(mut p, .RowId)?
+        for key in [b"\xff".to_vec(), b"\x01\0".to_vec(), b"\x03\x01\0\0\0\0\0\0\0\xff".to_vec()] {
+            assert (try records.insert(mut p, key, b"")) is .Err(.InvalidKey(_))
+        }
+        for key in ["", "7 bytes", "9 bytes.."] {
+            assert (try rows.insert(mut p, key, b"")) is .Err(.InvalidKey(_))
+        }
+        assert scan_rows(rows, mut p, .None, .None)? == []
+        let cursor = records.scan(mut p, .None, .None)?
+        assert !cursor.next(mut p, mut std.bytes.Bytes.new(), mut std.bytes.Bytes.new())?
+    }
 }
 
 test "a Record key that is not a record fails Corrupt" {
