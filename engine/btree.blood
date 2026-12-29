@@ -63,9 +63,9 @@ pub struct Tree { pub root: engine.pager.PageId, pub kind: KeyKind }
 
 /// Why a tree call failed.
 @derive(Show)
-pub enum TreeError {
+pub enum Error {
     /// The pager refused, or a page is not what the tree needs it to be.
-    Pager(engine.pager.PagerError)
+    Pager(engine.pager.Error)
     /// The key and value together are over [[MAX_ENTRY]].
     TooLarge { bytes: u64, max: u64 }
     /// The new key is not of the tree's [[KeyKind]].
@@ -124,12 +124,12 @@ pub fn decode_row_id(key: [u8]) -> i64 fails { engine.record.Corrupt } {
 
 /// Makes an empty tree. This and every other change needs an open transaction, and one that fails
 /// with `Pager` may be half done, so roll the transaction back.
-pub fn Tree.create(mut p: engine.pager.Pager, kind: KeyKind) -> Tree needs { engine.disk.Disk } fails { TreeError } {
+pub fn Tree.create(mut p: engine.pager.Pager, kind: KeyKind) -> Tree needs { engine.disk.Disk } fails { Error } {
     Tree { root: add_page(mut p, blank_page(LEAF))?, kind }
 }
 
 /// Adds an entry. Fails `Duplicate` if `key` is there already, and leaves it as it was.
-pub fn Tree.insert(t: Tree, mut p: engine.pager.Pager, key: [u8], value: [u8]) needs { engine.disk.Disk } fails { TreeError } {
+pub fn Tree.insert(t: Tree, mut p: engine.pager.Pager, key: [u8], value: [u8]) needs { engine.disk.Disk } fails { Error } {
     let bytes = key.len() + value.len()
     if bytes > MAX_ENTRY { fail .TooLarge { bytes, max: MAX_ENTRY } }
     t.kind.check(key) catch { e => fail .InvalidKey(e.what.clone()) }
@@ -140,7 +140,7 @@ pub fn Tree.insert(t: Tree, mut p: engine.pager.Pager, key: [u8], value: [u8]) n
 
 /// Looks up `key` and replaces what `out` holds with its value. Returns false, and leaves `out`
 /// alone, if there is none. Allocates only to grow `out` or to read a page that is not in memory.
-pub fn Tree.get(t: Tree, mut p: engine.pager.Pager, key: [u8], mut out: std.bytes.Bytes) -> bool needs { engine.disk.Disk } fails { TreeError } {
+pub fn Tree.get(t: Tree, mut p: engine.pager.Pager, key: [u8], mut out: std.bytes.Bytes) -> bool needs { engine.disk.Disk } fails { Error } {
     let (path, found) = t.seek(mut p, key)?
     if !found { return false }
     let step = path.last()
@@ -151,7 +151,7 @@ pub fn Tree.get(t: Tree, mut p: engine.pager.Pager, key: [u8], mut out: std.byte
 }
 
 /// Takes `key` and its value out. Returns false if there is none.
-pub fn Tree.remove(t: Tree, mut p: engine.pager.Pager, key: [u8]) -> bool needs { engine.disk.Disk } fails { TreeError } {
+pub fn Tree.remove(t: Tree, mut p: engine.pager.Pager, key: [u8]) -> bool needs { engine.disk.Disk } fails { Error } {
     let (path, found) = t.seek(mut p, key)?
     if !found { return false }
     // A page left empty goes, and so does its cell in the page above.
@@ -170,7 +170,7 @@ pub fn Tree.remove(t: Tree, mut p: engine.pager.Pager, key: [u8]) -> bool needs 
 }
 
 /// Frees every page of the tree, the root included.
-pub fn Tree.destroy(move t: Tree, mut p: engine.pager.Pager) needs { engine.disk.Disk } fails { TreeError } {
+pub fn Tree.destroy(move t: Tree, mut p: engine.pager.Pager) needs { engine.disk.Disk } fails { Error } {
     let pending: Vec<engine.pager.PageId> = [t.root]
     while (try pending.pop()) is .Ok(id) {
         let node = read_node(mut p, id)?
@@ -182,7 +182,7 @@ pub fn Tree.destroy(move t: Tree, mut p: engine.pager.Pager) needs { engine.disk
 }
 
 /// Starts a scan of the keys from `lo` up to but not including `hi`. `.None` leaves that end open.
-pub fn Tree.scan(t: Tree, mut p: engine.pager.Pager, lo: Option<[u8]>, hi: Option<[u8]>) -> Cursor needs { engine.disk.Disk } fails { TreeError } {
+pub fn Tree.scan(t: Tree, mut p: engine.pager.Pager, lo: Option<[u8]>, hi: Option<[u8]>) -> Cursor needs { engine.disk.Disk } fails { Error } {
     let path = match lo {
         .Some(key) => t.seek(mut p, key)?.0
         .None => Path.new(t.root)
@@ -192,7 +192,7 @@ pub fn Tree.scan(t: Tree, mut p: engine.pager.Pager, lo: Option<[u8]>, hi: Optio
 
 /// Replaces what `key` and `value` hold with the next entry. Returns false, and leaves them alone,
 /// once there are no more.
-pub fn Cursor.next(mut c: Cursor, mut p: engine.pager.Pager, mut key: std.bytes.Bytes, mut value: std.bytes.Bytes) -> bool needs { engine.disk.Disk } fails { TreeError } {
+pub fn Cursor.next(mut c: Cursor, mut p: engine.pager.Pager, mut key: std.bytes.Bytes, mut value: std.bytes.Bytes) -> bool needs { engine.disk.Disk } fails { Error } {
     while c.path.len > 0 {
         let step = c.path.last()
         let node = c.path.node(mut p)?
@@ -216,7 +216,7 @@ pub fn Cursor.next(mut c: Cursor, mut p: engine.pager.Pager, mut key: std.bytes.
 }
 
 /// The highest row id in a `RowId` tree, or 0 when it is empty.
-pub fn Tree.last_row_id(t: Tree, mut p: engine.pager.Pager) -> i64 needs { engine.disk.Disk } fails { TreeError } {
+pub fn Tree.last_row_id(t: Tree, mut p: engine.pager.Pager) -> i64 needs { engine.disk.Disk } fails { Error } {
     let path = Path.new(t.root)
     loop {
         let node = path.node(mut p)?
@@ -239,7 +239,7 @@ priv fn KeyKind.check(kind: KeyKind, key: [u8]) fails { engine.record.Corrupt } 
 
 /// Leads to the first entry not below `key`, and says whether it is `key`. The entry may be one past
 /// the end of its leaf.
-priv fn Tree.seek(t: Tree, mut p: engine.pager.Pager, key: [u8]) -> (Path, bool) needs { engine.disk.Disk } fails { TreeError } {
+priv fn Tree.seek(t: Tree, mut p: engine.pager.Pager, key: [u8]) -> (Path, bool) needs { engine.disk.Disk } fails { Error } {
     let path = Path.new(t.root)
     loop {
         let node = path.node(mut p)?
@@ -253,7 +253,7 @@ priv fn Tree.seek(t: Tree, mut p: engine.pager.Pager, key: [u8]) -> (Path, bool)
 
 /// Puts a cell where `path` leads. A full page splits, and its parent then gets a cell for the new
 /// page in the same way.
-priv fn Tree.put(t: Tree, mut p: engine.pager.Pager, mut path: Path, key: [u8], value: [u8]) needs { engine.disk.Disk } fails { TreeError } {
+priv fn Tree.put(t: Tree, mut p: engine.pager.Pager, mut path: Path, key: [u8], value: [u8]) needs { engine.disk.Disk } fails { Error } {
     let step = path.last()
     let page = write_page(mut p, step.page)?
     if insert_cell(mut page, step.at, key, value) { return }
@@ -278,7 +278,7 @@ priv fn Tree.put(t: Tree, mut p: engine.pager.Pager, mut path: Path, key: [u8], 
 priv fn Path.new(root: engine.pager.PageId) -> Path { Path { steps: [Step { page: root, at: 0 }; 32], len: 1 } }
 
 /// Lends the page of the last step. Removal never leaves an empty page below the root.
-priv fn Path.node(path: Path, mut p: engine.pager.Pager) -> Node from { p } needs { engine.disk.Disk } fails { TreeError } {
+priv fn Path.node(path: Path, mut p: engine.pager.Pager) -> Node from { p } needs { engine.disk.Disk } fails { Error } {
     let node = read_node(mut p, path.last().page)?
     if node.count == 0 && path.len > 1 { fail corrupt(node.id, "empty page below the root") }
     node
@@ -290,14 +290,14 @@ priv fn Path.last(path: Path) -> Step { path.steps[path.len - 1] }
 priv fn Path.advance(mut path: Path) { path.steps[path.len - 1].at += 1 }
 
 /// Goes down to the first cell of `page`.
-priv fn Path.push(mut path: Path, page: engine.pager.PageId) fails { TreeError } {
+priv fn Path.push(mut path: Path, page: engine.pager.PageId) fails { Error } {
     if path.len == path.steps.len() { fail corrupt(page, "tree is too deep") }
     path.steps[path.len] = Step { page, at: 0 }
     path.len += 1
 }
 
 /// Checks the header of page `id`. Cells are checked as they are read.
-priv fn parse_node(id: engine.pager.PageId, bytes: [u8]) -> Node fails { TreeError } {
+priv fn parse_node(id: engine.pager.PageId, bytes: [u8]) -> Node fails { Error } {
     let node = Node {
         id
         bytes
@@ -310,7 +310,7 @@ priv fn parse_node(id: engine.pager.PageId, bytes: [u8]) -> Node fails { TreeErr
     node
 }
 
-priv fn Node.cell(n: Node, i: u64) -> Cell fails { TreeError } {
+priv fn Node.cell(n: Node, i: u64) -> Cell fails { Error } {
     if i >= n.count { fail corrupt(n.id, "no such cell") }
     let at = load_u16(n.bytes, slot(i))
     if at < n.start || at + CELL_HEADER_BYTES > engine.pager.PAGE_SIZE { fail corrupt(n.id, "cell out of place") }
@@ -322,14 +322,14 @@ priv fn Node.cell(n: Node, i: u64) -> Cell fails { TreeError } {
 }
 
 /// The page that cell `i` of an interior page points to.
-priv fn Node.child(n: Node, i: u64) -> engine.pager.PageId fails { TreeError } {
+priv fn Node.child(n: Node, i: u64) -> engine.pager.PageId fails { Error } {
     let value = n.cell(i)?.value
     if value.len() != CHILD_BYTES { fail corrupt(n.id, "not a child pointer") }
     engine.pager.PageId { n: std.bytes.load_u32_le(value, 0) }
 }
 
 /// Orders the key of cell `i` against `key`.
-priv fn Node.compare(n: Node, kind: KeyKind, i: u64, key: [u8]) -> Ordering fails { TreeError } {
+priv fn Node.compare(n: Node, kind: KeyKind, i: u64, key: [u8]) -> Ordering fails { Error } {
     let own = n.cell(i)?.key
     match kind {
         .RowId => std.bytes.cmp(own, key)
@@ -339,7 +339,7 @@ priv fn Node.compare(n: Node, kind: KeyKind, i: u64, key: [u8]) -> Ordering fail
 
 /// Finds the first cell of a leaf not below `key`, or the cell of an interior page whose child `key`
 /// belongs under. Also says whether that cell's key is `key`.
-priv fn Node.search(n: Node, kind: KeyKind, key: [u8]) -> (u64, bool) fails { TreeError } {
+priv fn Node.search(n: Node, kind: KeyKind, key: [u8]) -> (u64, bool) fails { Error } {
     let lo = if n.is_leaf { 0u64 } else { 1 }
     let hi = n.count
     while lo < hi {
@@ -355,7 +355,7 @@ priv fn Node.search(n: Node, kind: KeyKind, key: [u8]) -> (u64, bool) fails { Tr
 
 /// Shares the cells out over two new pages, along with a new cell at `at`. On the rightmost page of
 /// its level, a new last cell goes alone, since the next key is likely to follow it.
-priv fn Node.split(n: Node, at: u64, key: [u8], value: [u8], is_rightmost: bool) -> (std.bytes.Bytes, std.bytes.Bytes) fails { TreeError } {
+priv fn Node.split(n: Node, at: u64, key: [u8], value: [u8], is_rightmost: bool) -> (std.bytes.Bytes, std.bytes.Bytes) fails { Error } {
     let kept = if is_rightmost && at == n.count { at } else { n.middle()? }
     let left = blank_page(n.bytes[KIND_AT])
     let right = blank_page(n.bytes[KIND_AT])
@@ -376,7 +376,7 @@ priv fn Node.split(n: Node, at: u64, key: [u8], value: [u8], is_rightmost: bool)
 }
 
 /// How many cells make up the first half of the page, by size.
-priv fn Node.middle(n: Node) -> u64 fails { TreeError } {
+priv fn Node.middle(n: Node) -> u64 fails { Error } {
     let used = slot(n.count) - HEADER_BYTES + engine.pager.PAGE_SIZE - n.start
     let left = 0u64
     for i in 0..n.count {
@@ -417,7 +417,7 @@ priv fn insert_cell(mut page: [u8], at: u64, key: [u8], value: [u8]) -> bool {
 
 /// [[insert_cell]] on a new page that takes over cells from page `id`. Only damage there can leave too
 /// little room.
-priv fn fill_cell(id: engine.pager.PageId, mut page: std.bytes.Bytes, at: u64, key: [u8], value: [u8]) fails { TreeError } {
+priv fn fill_cell(id: engine.pager.PageId, mut page: std.bytes.Bytes, at: u64, key: [u8], value: [u8]) fails { Error } {
     if !insert_cell(mut page.slice_mut(0, engine.pager.PAGE_SIZE), at, key, value) { fail corrupt(id, "cells overlap") }
 }
 
@@ -452,31 +452,31 @@ priv fn load_u16(page: [u8], at: u64) -> u64 { std.bytes.load_u16_le(page, at).t
 
 priv fn store_u16(mut page: [u8], at: u64, x: u64) { std.bytes.store_u16_le_slice(mut page, at, x.to_u16()) }
 
-priv fn corrupt(id: engine.pager.PageId, what: str) -> TreeError { .Pager(.Corrupt { page: id.n, what: what.clone() }) }
+priv fn corrupt(id: engine.pager.PageId, what: str) -> Error { .Pager(.Corrupt { page: id.n, what: what.clone() }) }
 
 /// Lends page `id` until the next call that takes the pager as `mut`.
-priv fn read_node(mut p: engine.pager.Pager, id: engine.pager.PageId) -> Node needs { engine.disk.Disk } fails { TreeError } {
+priv fn read_node(mut p: engine.pager.Pager, id: engine.pager.PageId) -> Node needs { engine.disk.Disk } fails { Error } {
     parse_node(id, p.read(id) catch { e => fail .Pager(e) })?
 }
 
 /// Lends page `id` for writing, as [[read_node]] does for reading.
-priv fn write_page(mut p: engine.pager.Pager, id: engine.pager.PageId) -> [u8] needs { engine.disk.Disk } fails { TreeError } {
+priv fn write_page(mut p: engine.pager.Pager, id: engine.pager.PageId) -> [u8] needs { engine.disk.Disk } fails { Error } {
     p.write(id) catch { e => fail .Pager(e) }
 }
 
 /// Makes `image` the content of page `id`.
-priv fn store_page(mut p: engine.pager.Pager, id: engine.pager.PageId, image: [u8]) needs { engine.disk.Disk } fails { TreeError } {
+priv fn store_page(mut p: engine.pager.Pager, id: engine.pager.PageId, image: [u8]) needs { engine.disk.Disk } fails { Error } {
     let page = write_page(mut p, id)?
     let _ = page.copy_bytes(image)
 }
 
 /// Allocates a page with `image` as its content.
-priv fn add_page(mut p: engine.pager.Pager, image: [u8]) -> engine.pager.PageId needs { engine.disk.Disk } fails { TreeError } {
+priv fn add_page(mut p: engine.pager.Pager, image: [u8]) -> engine.pager.PageId needs { engine.disk.Disk } fails { Error } {
     let id = p.allocate() catch { e => fail .Pager(e) }
     store_page(mut p, id, image)?
     id
 }
 
-priv fn free_page(mut p: engine.pager.Pager, id: engine.pager.PageId) fails { TreeError } {
+priv fn free_page(mut p: engine.pager.Pager, id: engine.pager.PageId) fails { Error } {
     p.free(id) catch { e => fail .Pager(e) }
 }

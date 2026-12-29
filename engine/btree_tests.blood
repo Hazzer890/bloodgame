@@ -1,7 +1,7 @@
 namespace engine.btree
 
 /// A new tree in an open transaction.
-priv fn new_tree(kind: KeyKind) -> (engine.pager.Pager, Tree) needs { engine.disk.Disk } fails { engine.pager.PagerError, TreeError } {
+priv fn new_tree(kind: KeyKind) -> (engine.pager.Pager, Tree) needs { engine.disk.Disk } fails { engine.pager.Error, Error } {
     let p = engine.pager.Pager.open("a.db", engine.pager.Options {})?
     p.begin()?
     let t = Tree.create(mut p, kind)?
@@ -15,12 +15,12 @@ priv fn value_of(id: i64) -> std.bytes.Bytes {
     value
 }
 
-priv fn insert_rows(t: Tree, mut p: engine.pager.Pager, ids: [i64]) needs { engine.disk.Disk } fails { TreeError } {
+priv fn insert_rows(t: Tree, mut p: engine.pager.Pager, ids: [i64]) needs { engine.disk.Disk } fails { Error } {
     for id in ids { t.insert(mut p, encode_row_id(id), value_of(id))? }
 }
 
 /// Fails a check unless `t` holds exactly the rows `insert_rows` made for `ids`, which must ascend.
-priv fn assert_rows(t: Tree, mut p: engine.pager.Pager, ids: [i64]) needs { engine.disk.Disk } fails { TreeError } {
+priv fn assert_rows(t: Tree, mut p: engine.pager.Pager, ids: [i64]) needs { engine.disk.Disk } fails { Error } {
     let out = std.bytes.Bytes.new()
     let missing = 0u64
     for id in ids {
@@ -31,7 +31,7 @@ priv fn assert_rows(t: Tree, mut p: engine.pager.Pager, ids: [i64]) needs { engi
 }
 
 /// The row ids a scan of `[lo, hi)` visits, in order.
-priv fn scan_rows(t: Tree, mut p: engine.pager.Pager, lo: Option<i64>, hi: Option<i64>) -> Vec<i64> needs { engine.disk.Disk } fails { TreeError } {
+priv fn scan_rows(t: Tree, mut p: engine.pager.Pager, lo: Option<i64>, hi: Option<i64>) -> Vec<i64> needs { engine.disk.Disk } fails { Error } {
     let from = encode_row_id(lo ?? 0)
     let to = encode_row_id(hi ?? 0)
     let cursor = t.scan(mut p, if lo is .Some(_) { .Some(from) } else { .None }, if hi is .Some(_) { .Some(to) } else { .None })?
@@ -57,14 +57,14 @@ priv fn wide_key(n: i64) -> std.bytes.Bytes {
 }
 
 /// The page that cell `i` of interior page `page` points to.
-priv fn child_of(mut p: engine.pager.Pager, page: engine.pager.PageId, i: u64) -> engine.pager.PageId needs { engine.disk.Disk } fails { engine.pager.PagerError } {
+priv fn child_of(mut p: engine.pager.Pager, page: engine.pager.PageId, i: u64) -> engine.pager.PageId needs { engine.disk.Disk } fails { engine.pager.Error } {
     let bytes = p.read(page)?
     let cell = load_u16(bytes, slot(i))
     engine.pager.PageId { n: std.bytes.load_u32_le(bytes, cell + CELL_HEADER_BYTES + load_u16(bytes, cell)) }
 }
 
 /// How many levels `t` has.
-priv fn height(t: Tree, mut p: engine.pager.Pager) -> u64 needs { engine.disk.Disk } fails { engine.pager.PagerError } {
+priv fn height(t: Tree, mut p: engine.pager.Pager) -> u64 needs { engine.disk.Disk } fails { engine.pager.Error } {
     let page = t.root
     let levels = 1u64
     while p.read(page)?[KIND_AT] == INTERIOR {
@@ -75,7 +75,7 @@ priv fn height(t: Tree, mut p: engine.pager.Pager) -> u64 needs { engine.disk.Di
 }
 
 /// How many pages `t` has.
-priv fn tree_pages(t: Tree, mut p: engine.pager.Pager) -> u32 needs { engine.disk.Disk } fails { engine.pager.PagerError } {
+priv fn tree_pages(t: Tree, mut p: engine.pager.Pager) -> u32 needs { engine.disk.Disk } fails { engine.pager.Error } {
     let pages: Vec<engine.pager.PageId> = [t.root]
     let seen = 0u64
     while seen < pages.len() {
@@ -90,7 +90,7 @@ priv fn tree_pages(t: Tree, mut p: engine.pager.Pager) -> u32 needs { engine.dis
 }
 
 /// How many pages are free.
-priv fn free_pages(mut p: engine.pager.Pager) -> u32 needs { engine.disk.Disk } fails { engine.pager.PagerError } {
+priv fn free_pages(mut p: engine.pager.Pager) -> u32 needs { engine.disk.Disk } fails { engine.pager.Error } {
     let count = 0u32
     let next = p.header.free_head
     while next != 0 {
@@ -192,7 +192,7 @@ priv fn model_key(kind: KeyKind, id: i64) -> std.bytes.Bytes {
 
 /// Makes 2,000 random calls on a tree and on a `Map`, and fails a check if they ever disagree or a
 /// page is lost. Returns the most levels the tree had.
-priv fn check_against_map(kind: KeyKind, seed: u64) -> u64 needs { engine.disk.Disk } fails { engine.pager.PagerError, TreeError } {
+priv fn check_against_map(kind: KeyKind, seed: u64) -> u64 needs { engine.disk.Disk } fails { engine.pager.Error, Error } {
     let (p, t) = new_tree(kind)?
     let rng = std.rand.seeded(seed)
     let model: Map<i64, Vec<u8>> = Map.new()
@@ -445,7 +445,7 @@ test "root page id is stable across splits" {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn get_without_heap(t: Tree, mut p: engine.pager.Pager, key: [u8], mut out: std.bytes.Bytes) -> bool needs { engine.disk.Disk } fails { TreeError } {
+priv fn get_without_heap(t: Tree, mut p: engine.pager.Pager, key: [u8], mut out: std.bytes.Bytes) -> bool needs { engine.disk.Disk } fails { Error } {
     t.get(mut p, key, mut out)?
 }
 
@@ -462,7 +462,7 @@ test "get does not allocate on a warm cache" {
 }
 
 /// Every call on `t` in turn. Damage may make each fail, but only as `Corrupt`.
-priv fn assert_no_trap(t: Tree, mut p: engine.pager.Pager) needs { engine.disk.Disk } fails { TreeError } {
+priv fn assert_no_trap(t: Tree, mut p: engine.pager.Pager) needs { engine.disk.Disk } fails { Error } {
     let key = std.bytes.Bytes.new()
     let value = std.bytes.Bytes.new()
     for id in [1i64, 150, 301] {

@@ -182,7 +182,7 @@ priv fn is_fatal(e: engine.database.Error) -> bool {
 /// line of a syntax error.
 priv fn execute(mut db: engine.database.Database, sql: str, lines_before: u64, csv: bool) needs { engine.disk.Disk, std.sys.Stdio } fails { engine.database.Error, std.sys.IoError } {
     let statements = engine.parser.parse(sql) catch { e =>
-        fail engine.database.Error.Parse(engine.parser.ParseError { line: e.line + lines_before, ..e })
+        fail engine.database.Error.Parse(engine.parser.Error { line: e.line + lines_before, ..e })
     }
     for s in statements {
         match db.run_statement(s)? {

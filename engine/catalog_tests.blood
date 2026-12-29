@@ -1,7 +1,7 @@
 namespace engine.catalog
 
 /// The catalog of a new database, in an open transaction.
-priv fn new_catalog() -> (engine.pager.Pager, Catalog) needs { engine.disk.Disk } fails { engine.pager.PagerError, SchemaError } {
+priv fn new_catalog() -> (engine.pager.Pager, Catalog) needs { engine.disk.Disk } fails { engine.pager.Error, Error } {
     let p = engine.pager.Pager.open("a.db", engine.pager.Options {})?
     let c = Catalog.load(mut p)?
     p.begin()?
@@ -9,7 +9,7 @@ priv fn new_catalog() -> (engine.pager.Pager, Catalog) needs { engine.disk.Disk 
 }
 
 /// Adds `customers`, with an `INTEGER PRIMARY KEY`, an index on each other column, and no rows.
-priv fn create_customers(mut c: Catalog, mut p: engine.pager.Pager) needs { engine.disk.Disk } fails { SchemaError } {
+priv fn create_customers(mut c: Catalog, mut p: engine.pager.Pager) needs { engine.disk.Disk } fails { Error } {
     c.create_table(mut p, "customers", [
         Column { name: "id", kind: .Integer, primary_key: true }
         Column { name: "name", kind: .Text, not_null: true }
@@ -20,7 +20,7 @@ priv fn create_customers(mut c: Catalog, mut p: engine.pager.Pager) needs { engi
 }
 
 /// Adds `notes`, whose row id is hidden.
-priv fn create_notes(mut c: Catalog, mut p: engine.pager.Pager) needs { engine.disk.Disk } fails { SchemaError } {
+priv fn create_notes(mut c: Catalog, mut p: engine.pager.Pager) needs { engine.disk.Disk } fails { Error } {
     c.create_table(mut p, "notes", [Column { name: "body", kind: .Text }])?
 }
 
@@ -29,7 +29,7 @@ priv fn customer(id: engine.value.Value, name: str, score: f64) -> Vec<engine.va
 }
 
 /// Every key and value of `t` in order.
-priv fn entries(t: engine.btree.Tree, mut p: engine.pager.Pager) -> Vec<(Vec<u8>, Vec<u8>)> needs { engine.disk.Disk } fails { engine.btree.TreeError } {
+priv fn entries(t: engine.btree.Tree, mut p: engine.pager.Pager) -> Vec<(Vec<u8>, Vec<u8>)> needs { engine.disk.Disk } fails { engine.btree.Error } {
     let found = []
     let key = std.bytes.Bytes.new()
     let value = std.bytes.Bytes.new()
@@ -38,10 +38,10 @@ priv fn entries(t: engine.btree.Tree, mut p: engine.pager.Pager) -> Vec<(Vec<u8>
     found
 }
 
-priv fn find_table(c: Catalog, name: str) -> view Table fails { SchemaError } { c.table(name) ?? fail .NoSuchTable(name.clone()) }
+priv fn find_table(c: Catalog, name: str) -> view Table fails { Error } { c.table(name) ?? fail .NoSuchTable(name.clone()) }
 
 /// Every row of `table`, each led by its row id.
-priv fn rows(c: Catalog, mut p: engine.pager.Pager, table: str) -> Vec<Vec<engine.value.Value>> needs { engine.disk.Disk } fails { engine.btree.TreeError, engine.record.Corrupt, SchemaError } {
+priv fn rows(c: Catalog, mut p: engine.pager.Pager, table: str) -> Vec<Vec<engine.value.Value>> needs { engine.disk.Disk } fails { engine.btree.Error, engine.record.Corrupt, Error } {
     let found = []
     for (key, value) in move entries(find_table(c, table)?.tree, mut p)? {
         let row: Vec<engine.value.Value> = [.Int(engine.btree.decode_row_id(key)?)]
@@ -52,7 +52,7 @@ priv fn rows(c: Catalog, mut p: engine.pager.Pager, table: str) -> Vec<Vec<engin
 }
 
 /// Fails a check unless each index of `table` holds exactly the table's values, in order.
-priv fn assert_indexed(c: Catalog, mut p: engine.pager.Pager, table: str) needs { engine.disk.Disk } fails { engine.btree.TreeError, engine.record.Corrupt, SchemaError } {
+priv fn assert_indexed(c: Catalog, mut p: engine.pager.Pager, table: str) needs { engine.disk.Disk } fails { engine.btree.Error, engine.record.Corrupt, Error } {
     let stored = rows(c, mut p, table)?
     for index in find_table(c, table)?.indexes {
         let want = [[row[index.column + 1].clone(), row[0].clone()] for row in stored]

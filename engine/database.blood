@@ -26,13 +26,13 @@ namespace engine.database
 /// Why a call failed.
 @derive(Show)
 pub enum Error {
-    Parse(engine.parser.ParseError)
-    Exec(engine.exec.ExecError)
+    Parse(engine.parser.Error)
+    Exec(engine.exec.Error)
     /// The disk refused, or the file is damaged or no database. This is never inside `Exec`.
-    Storage(engine.pager.PagerError)
+    Storage(engine.pager.Error)
     /// The statement was not tried, since the disk still refuses to undo an earlier one (see
     /// [[Database.run_statement]]). This holds why.
-    NotRun(engine.pager.PagerError)
+    NotRun(engine.pager.Error)
     /// `BEGIN` inside a transaction, or `COMMIT` or `ROLLBACK` outside one.
     Transaction { why: str }
 }
@@ -222,8 +222,8 @@ priv fn Database.execute(mut db: Database, s: engine.ast.Statement) -> Outcome n
 }
 
 /// Gives trouble with the disk or the file one place in [[Error]], however deep it came up.
-priv fn exec_error(move e: engine.exec.ExecError) -> Error {
+priv fn exec_error(move e: engine.exec.Error) -> Error {
     if e is .Schema(.Tree(.Pager(cause))) { .Storage(cause.clone()) } else { .Exec(e) }
 }
 
-priv fn schema_error(move e: engine.catalog.SchemaError) -> Error { exec_error(.Schema(e)) }
+priv fn schema_error(move e: engine.catalog.Error) -> Error { exec_error(.Schema(e)) }

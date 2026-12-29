@@ -1,7 +1,7 @@
 namespace engine.disk
 
 /// Up to `len` bytes of `file` from `offset`.
-priv fn read(file: File, offset: u64, len: u64) -> Vec<u8> needs { Disk } fails { DiskError } {
+priv fn read(file: File, offset: u64, len: u64) -> Vec<u8> needs { Disk } fails { Error } {
     let bytes = std.bytes.Bytes.new()
     let count = Disk.read_at(file, offset, len, mut bytes)?
     assert count == bytes.len()
@@ -9,7 +9,7 @@ priv fn read(file: File, offset: u64, len: u64) -> Vec<u8> needs { Disk } fails 
 }
 
 /// Everything in `file`.
-priv fn contents(file: File) -> Vec<u8> needs { Disk } fails { DiskError } {
+priv fn contents(file: File) -> Vec<u8> needs { Disk } fails { Error } {
     read(file, 0, Disk.size(file)?)?
 }
 

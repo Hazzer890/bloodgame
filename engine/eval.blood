@@ -52,21 +52,21 @@ pub fn Scope.add_table(mut s: Scope, called: str, t: engine.catalog.Table) {
 
 /// Resolves the names in `e` and checks its types. `Null` fits everywhere. After a failure `aggregates`
 /// may be incomplete.
-pub fn Scope.bind(mut s: Scope, e: engine.ast.Expr) -> Expr fails { engine.exec.ExecError } {
+pub fn Scope.bind(mut s: Scope, e: engine.ast.Expr) -> Expr fails { engine.exec.Error } {
     let bound = s.resolve(e)?
     let _ = s.sample(bound)?
     bound
 }
 
 /// [[Scope.bind]] for an expression that is used as a condition, so it cannot be text.
-pub fn Scope.bind_condition(mut s: Scope, e: engine.ast.Expr) -> Expr fails { engine.exec.ExecError } {
+pub fn Scope.bind_condition(mut s: Scope, e: engine.ast.Expr) -> Expr fails { engine.exec.Error } {
     let bound = s.resolve(e)?
     let _ = truth(s.sample(bound)?)?
     bound
 }
 
 /// [[Scope.bind]] for an expression whose value goes into `column`, so it must be of a type that fits there.
-pub fn Scope.bind_value(mut s: Scope, e: engine.ast.Expr, column: engine.catalog.Column) -> Expr fails { engine.exec.ExecError } {
+pub fn Scope.bind_value(mut s: Scope, e: engine.ast.Expr, column: engine.catalog.Column) -> Expr fails { engine.exec.Error } {
     let bound = s.resolve(e)?
     let _ = engine.value.coerce(s.sample(bound)?, column.kind) catch {
         _ => fail .Schema(.TypeMismatch { column: column.name.clone(), want: column.kind })
@@ -74,7 +74,7 @@ pub fn Scope.bind_value(mut s: Scope, e: engine.ast.Expr, column: engine.catalog
     bound
 }
 
-priv fn Scope.resolve(mut s: Scope, e: engine.ast.Expr) -> Expr fails { engine.exec.ExecError } {
+priv fn Scope.resolve(mut s: Scope, e: engine.ast.Expr) -> Expr fails { engine.exec.Error } {
     match e {
         .Literal(v) => .Literal(v.clone())
         .Column { table, name } => .Slot(s.find(table, name)?)
@@ -88,7 +88,7 @@ priv fn Scope.resolve(mut s: Scope, e: engine.ast.Expr) -> Expr fails { engine.e
 /// A value of the type that `e` gives: 1, 1.0 or `''`, or `Null` if `e` is never anything else. Running
 /// the operators on samples refuses wrong types just as [[Expr.eval]] would, but on both sides of an `AND`
 /// or `OR`. Ones cannot overflow.
-priv fn Scope.sample(s: Scope, e: Expr) -> engine.value.Value fails { engine.exec.ExecError } {
+priv fn Scope.sample(s: Scope, e: Expr) -> engine.value.Value fails { engine.exec.Error } {
     let result: engine.value.Value = match e {
         .Literal(v) => v.clone()
         .Slot(i) => return s.sample_slot(i)?
@@ -113,7 +113,7 @@ priv fn Scope.sample(s: Scope, e: Expr) -> engine.value.Value fails { engine.exe
 }
 
 /// [[Scope.sample]] for a column, or for an aggregate, whose slots come after the columns.
-priv fn Scope.sample_slot(s: Scope, i: u64) -> engine.value.Value fails { engine.exec.ExecError } {
+priv fn Scope.sample_slot(s: Scope, i: u64) -> engine.value.Value fails { engine.exec.Error } {
     if i < s.columns.len() {
         return match s.columns[i].kind {
             .Integer => .Int(1)
@@ -133,7 +133,7 @@ priv fn Scope.sample_slot(s: Scope, i: u64) -> engine.value.Value fails { engine
 }
 
 /// The position of a column. Names match without regard to ASCII case.
-priv fn Scope.find(s: Scope, table: Option<str>, name: str) -> u64 fails { engine.exec.ExecError } {
+priv fn Scope.find(s: Scope, table: Option<str>, name: str) -> u64 fails { engine.exec.Error } {
     let found = [
         i for i in 0..s.columns.len()
         if s.columns[i].name.eq_ignore_ascii_case(name) && (table is .None || table is .Some(t) && s.columns[i].table.eq_ignore_ascii_case(t))
@@ -143,7 +143,7 @@ priv fn Scope.find(s: Scope, table: Option<str>, name: str) -> u64 fails { engin
     if found.is_empty() { fail .NoSuchColumn(written) } else { fail .AmbiguousColumn(written) }
 }
 
-priv fn Scope.resolve_aggregate(mut s: Scope, f: engine.ast.AggregateFn, arg: Option<Box<engine.ast.Expr>>) -> Expr fails { engine.exec.ExecError } {
+priv fn Scope.resolve_aggregate(mut s: Scope, f: engine.ast.AggregateFn, arg: Option<Box<engine.ast.Expr>>) -> Expr fails { engine.exec.Error } {
     // Taken while `arg` is resolved, so that an aggregate inside it is refused.
     let .Some(aggregates) = s.aggregates.take() else {
         fail .Misuse("an aggregate can only be in the SELECT list or ORDER BY, and not inside another")
@@ -156,7 +156,7 @@ priv fn Scope.resolve_aggregate(mut s: Scope, f: engine.ast.AggregateFn, arg: Op
 }
 
 /// The value of `e` for one row, laid out as in the [[Scope]] that bound it.
-pub fn Expr.eval(e: Expr, row: [engine.value.Value]) -> engine.value.Value fails { engine.exec.ExecError } {
+pub fn Expr.eval(e: Expr, row: [engine.value.Value]) -> engine.value.Value fails { engine.exec.Error } {
     match e {
         .Literal(v) => v.clone()
         .Slot(i) => row[i].clone()
@@ -173,7 +173,7 @@ pub fn Expr.eval(e: Expr, row: [engine.value.Value]) -> engine.value.Value fails
 }
 
 /// Whether `e` is true for `row`, and not false or `Null`.
-pub fn Expr.holds(e: Expr, row: [engine.value.Value]) -> bool fails { engine.exec.ExecError } {
+pub fn Expr.holds(e: Expr, row: [engine.value.Value]) -> bool fails { engine.exec.Error } {
     truth(e.eval(row)?)? == .Some(true)
 }
 
@@ -188,7 +188,7 @@ pub fn Expr.is_built_from(e: Expr, is_given: Expr -> bool) -> bool {
 }
 
 /// Applies a binary operator to two values.
-pub fn combine(op: engine.ast.BinaryOp, a: engine.value.Value, b: engine.value.Value) -> engine.value.Value fails { engine.exec.ExecError } {
+pub fn combine(op: engine.ast.BinaryOp, a: engine.value.Value, b: engine.value.Value) -> engine.value.Value fails { engine.exec.Error } {
     truth_value(.Some(match op {
         .And | .Or => return connect(truth(a)?, truth(b)?, op == .Or)
         _ if a is .Null || b is .Null => return .Null
@@ -211,7 +211,7 @@ pub fn combine(op: engine.ast.BinaryOp, a: engine.value.Value, b: engine.value.V
 ///
 /// Sorting, `MIN` and `MAX` use [[engine.value.compare]] alone. It orders all values, and a column
 /// never mixes the two.
-priv fn order(a: engine.value.Value, b: engine.value.Value) -> Ordering fails { engine.exec.ExecError } {
+priv fn order(a: engine.value.Value, b: engine.value.Value) -> Ordering fails { engine.exec.Error } {
     if (a is .Text(_)) != (b is .Text(_)) { fail .Misuse("cannot compare TEXT with a number") }
     engine.value.compare(a, b)
 }
@@ -223,7 +223,7 @@ priv fn connect(a: Option<bool>, b: Option<bool>, settles: bool) -> engine.value
 }
 
 /// `+ - * /` on numbers. Two `Int`s give an `Int`, and anything else a `Real`.
-priv fn arithmetic(op: engine.ast.BinaryOp, a: engine.value.Value, b: engine.value.Value) -> engine.value.Value fails { engine.exec.ExecError } {
+priv fn arithmetic(op: engine.ast.BinaryOp, a: engine.value.Value, b: engine.value.Value) -> engine.value.Value fails { engine.exec.Error } {
     if a is .Int(x) && b is .Int(y) {
         return try {
             .Int(match op {
@@ -234,7 +234,7 @@ priv fn arithmetic(op: engine.ast.BinaryOp, a: engine.value.Value, b: engine.val
             })
         } catch {
             std.DivByZero {} => .Null
-            std.Overflow {} => fail engine.exec.ExecError.Overflow
+            std.Overflow {} => fail engine.exec.Error.Overflow
         }
     }
     let (x, y) = (to_real(a)?, to_real(b)?)
@@ -248,7 +248,7 @@ priv fn arithmetic(op: engine.ast.BinaryOp, a: engine.value.Value, b: engine.val
     if result.is_nan() { .Null } else { .Real(result) }
 }
 
-priv fn negate(v: engine.value.Value) -> engine.value.Value fails { engine.exec.ExecError } {
+priv fn negate(v: engine.value.Value) -> engine.value.Value fails { engine.exec.Error } {
     match v {
         .Null => .Null
         .Int(i) => .Int(i.checked_neg() catch { _ => fail .Overflow })
@@ -256,7 +256,7 @@ priv fn negate(v: engine.value.Value) -> engine.value.Value fails { engine.exec.
     }
 }
 
-priv fn to_real(v: engine.value.Value) -> f64 fails { engine.exec.ExecError } {
+priv fn to_real(v: engine.value.Value) -> f64 fails { engine.exec.Error } {
     match v {
         .Int(i) => i.to_f64()
         .Real(r) => r
@@ -265,7 +265,7 @@ priv fn to_real(v: engine.value.Value) -> f64 fails { engine.exec.ExecError } {
 }
 
 /// Reads a value as a condition. `.None` is SQL's unknown.
-priv fn truth(v: engine.value.Value) -> Option<bool> fails { engine.exec.ExecError } {
+priv fn truth(v: engine.value.Value) -> Option<bool> fails { engine.exec.Error } {
     match v {
         .Null => .None
         .Int(i) => .Some(i != 0)

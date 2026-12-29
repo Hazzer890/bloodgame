@@ -24,7 +24,7 @@ priv fn select(move e: engine.ast.Expr) -> engine.ast.Statement {
 }
 
 /// Parses one expression.
-priv fn expression(sql: str) -> engine.ast.Statement fails { ParseError } {
+priv fn expression(sql: str) -> engine.ast.Statement fails { Error } {
     let script = parse("SELECT $sql")?
     assert script.len() == 1
     script[0].clone()
@@ -295,13 +295,13 @@ test "a reserved word needs double quotes to be a name" {
 }
 
 test "errors carry line and column" {
-    assert (try parse("SELECT * FORM t")) == .Err(ParseError {
+    assert (try parse("SELECT * FORM t")) == .Err(Error {
         at: 9
         line: 1
         column: 10
         message: "expected FROM, found FORM"
     })
-    assert (try parse("SELECT 1;\n-- 日本\nSELECT 'é', FROM t")) == .Err(ParseError {
+    assert (try parse("SELECT 1;\n-- 日本\nSELECT 'é', FROM t")) == .Err(Error {
         at: 33
         line: 3
         column: 14

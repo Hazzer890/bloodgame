@@ -6,7 +6,7 @@ pub struct File { priv id: u64 }
 
 /// Why a disk operation failed.
 @derive(Show)
-pub enum DiskError {
+pub enum Error {
     /// Nothing is at `path`, and the caller did not ask to create it.
     NotFound { path: str }
     /// Another holder has `path` open.
@@ -18,24 +18,24 @@ pub enum DiskError {
 /// The only way the engine reaches storage. Kept small, so a layer that wraps it stays short.
 pub service Disk {
     /// Opens `path` under an exclusive lock. `create` makes a missing file and syncs its directory.
-    fn open(path: str, create: bool) -> File fails { DiskError }
+    fn open(path: str, create: bool) -> File fails { Error }
     /// Appends up to `len` bytes from `offset` to `into` and returns how many, short only at the
     /// end of the file.
-    fn read_at(file: File, offset: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { DiskError }
+    fn read_at(file: File, offset: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { Error }
     /// Writes all of `data` at `offset`, filling any gap past the end of the file with zeros.
-    fn write_at(file: File, offset: u64, data: [u8]) fails { DiskError }
+    fn write_at(file: File, offset: u64, data: [u8]) fails { Error }
     /// Returns once everything written so far would survive a power loss.
-    fn sync(file: File) fails { DiskError }
+    fn sync(file: File) fails { Error }
     /// The length of the file in bytes.
-    fn size(file: File) -> u64 fails { DiskError }
+    fn size(file: File) -> u64 fails { Error }
     /// Cuts the file to `len` bytes, or extends it with zeros.
-    fn truncate(file: File, len: u64) fails { DiskError }
+    fn truncate(file: File, len: u64) fails { Error }
     /// Closes the file and drops its lock. Later calls on `file` fail.
     fn close(file: File)
 }
 
 /// Lends what an open-file table holds for a `File`, or fails if it was closed or lost in a crash.
-priv fn opened<T: ?Discard>(slot: Option<T>) -> view T fails { DiskError } {
+priv fn opened<T: ?Discard>(slot: Option<T>) -> view T fails { Error } {
     match slot {
         .Some(entry) => entry
         .None => fail .Io { path: "", detail: "file is not open" }
@@ -55,38 +55,38 @@ pub layer Disk.Live: Disk needs { std.sys.Fs } {
     let files: Shared<Mutex<Vec<Option<HostFile>>>> = Shared.new_mutex(Vec.new_linear<Option<HostFile>>())
     defer close_all(move files)
 
-    fn open(path: str, create: bool) -> File fails { DiskError } {
+    fn open(path: str, create: bool) -> File fails { Error } {
         let host = open_host(path, create)?
         Shared.with_mutex(files) { mut open =>
             open.push_linear(.Some(move host))
             File { id: open.len_linear() - 1 }
         }
     }
-    fn read_at(file: File, offset: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { DiskError } {
+    fn read_at(file: File, offset: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { Error } {
         Shared.with_mutex(files) { mut open =>
             let host = opened(open[file.id])?
             std.sys.Fs.read_at(host.fd, offset, len, mut into) catch { e => fail disk_error(e, host.path) }
         }
     }
-    fn write_at(file: File, offset: u64, data: [u8]) fails { DiskError } {
+    fn write_at(file: File, offset: u64, data: [u8]) fails { Error } {
         Shared.with_mutex(files) { mut open =>
             let host = opened(open[file.id])?
             let _ = std.sys.Fs.write_at(host.fd, offset, data) catch { e => fail disk_error(e, host.path) }
         }
     }
-    fn sync(file: File) fails { DiskError } {
+    fn sync(file: File) fails { Error } {
         Shared.with_mutex(files) { mut open =>
             let host = opened(open[file.id])?
             std.sys.Fs.sync(host.fd, .Stable) catch { e => fail disk_error(e, host.path) }
         }
     }
-    fn size(file: File) -> u64 fails { DiskError } {
+    fn size(file: File) -> u64 fails { Error } {
         Shared.with_mutex(files) { mut open =>
             let host = opened(open[file.id])?
             std.sys.Fs.size(host.fd) catch { e => fail disk_error(e, host.path) }
         }
     }
-    fn truncate(file: File, len: u64) fails { DiskError } {
+    fn truncate(file: File, len: u64) fails { Error } {
         Shared.with_mutex(files) { mut open =>
             let host = opened(open[file.id])?
             std.sys.Fs.truncate(host.fd, len) catch { e => fail disk_error(e, host.path) }
@@ -97,7 +97,7 @@ pub layer Disk.Live: Disk needs { std.sys.Fs } {
     }
 }
 
-priv fn open_host(path: str, create: bool) -> HostFile needs { std.sys.Fs } fails { DiskError } {
+priv fn open_host(path: str, create: bool) -> HostFile needs { std.sys.Fs } fails { Error } {
     try {
         let fd = std.sys.Fs.open(path, if create { .ReadWriteCreate } else { .ReadWrite })?
         errdefer std.sys.Fs.close_quiet(move fd)
@@ -127,7 +127,7 @@ priv fn close_all(move files: Shared<Mutex<Vec<Option<HostFile>>>>) needs { std.
     }
 }
 
-priv fn disk_error(e: std.sys.IoError, path: str) -> DiskError {
+priv fn disk_error(e: std.sys.IoError, path: str) -> Error {
     match e.kind {
         .NotFound => .NotFound(path.clone())
         .WouldBlock => .Locked(path.clone())
@@ -141,7 +141,7 @@ priv fn disk_error(e: std.sys.IoError, path: str) -> DiskError {
 pub service MemoryControl {
     /// Power loss: every file returns to its content at its last sync, and open files are lost.
     fn crash()
-    /// Makes the `n`th `write_at` or `sync` from now fail with `DiskError.Io` and change nothing.
+    /// Makes the `n`th `write_at` or `sync` from now fail with `Error.Io` and change nothing.
     /// Calls after it succeed. `0` clears a pending failure.
     fn fail_after(n: u64)
     /// How many `write_at` calls have succeeded.
@@ -168,7 +168,7 @@ priv struct MemoryState {
 pub layer Disk.Memory: Disk, MemoryControl {
     let state: Shared<Mutex<MemoryState>> = Shared.new_mutex(MemoryState { files: [], open: [] })
 
-    fn open(path: str, create: bool) -> File fails { DiskError } {
+    fn open(path: str, create: bool) -> File fails { Error } {
         Shared.with_mutex(state) { mut s =>
             let at = s.files.find_index { f => f.path == path } ?? s.files.len()
             if at == s.files.len() {
@@ -180,7 +180,7 @@ pub layer Disk.Memory: Disk, MemoryControl {
             File { id: s.open.len() - 1 }
         }
     }
-    fn read_at(file: File, offset: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { DiskError } {
+    fn read_at(file: File, offset: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { Error } {
         Shared.with_mutex(state) { mut s =>
             let bytes = s.files[opened(s.open[file.id])?].current.view_of()
             let from = std.num.min(offset, bytes.len())
@@ -189,7 +189,7 @@ pub layer Disk.Memory: Disk, MemoryControl {
             count
         }
     }
-    fn write_at(file: File, offset: u64, data: [u8]) fails { DiskError } {
+    fn write_at(file: File, offset: u64, data: [u8]) fails { Error } {
         Shared.with_mutex(state) { mut s =>
             let at = opened(s.open[file.id])?
             s.count_down(at)?
@@ -199,17 +199,17 @@ pub layer Disk.Memory: Disk, MemoryControl {
             s.writes += 1
         }
     }
-    fn sync(file: File) fails { DiskError } {
+    fn sync(file: File) fails { Error } {
         Shared.with_mutex(state) { mut s =>
             let at = opened(s.open[file.id])?
             s.count_down(at)?
             s.files[at].durable = s.files[at].current.clone()
         }
     }
-    fn size(file: File) -> u64 fails { DiskError } {
+    fn size(file: File) -> u64 fails { Error } {
         Shared.with_mutex(state) { mut s => s.files[opened(s.open[file.id])?].current.len() }
     }
-    fn truncate(file: File, len: u64) fails { DiskError } {
+    fn truncate(file: File, len: u64) fails { Error } {
         Shared.with_mutex(state) { mut s =>
             let at = opened(s.open[file.id])?
             s.files[at].current.resize(len, 0)
@@ -233,7 +233,7 @@ pub layer Disk.Memory: Disk, MemoryControl {
 }
 
 /// Steps the pending failure, and fails when this call is the one it was set for.
-priv fn MemoryState.count_down(mut s: MemoryState, at: u64) fails { DiskError } {
+priv fn MemoryState.count_down(mut s: MemoryState, at: u64) fails { Error } {
     if s.fail_in == 0 { return }
     s.fail_in -= 1
     if s.fail_in == 0 { fail .Io { path: s.files[at].path.clone(), detail: "injected failure" } }

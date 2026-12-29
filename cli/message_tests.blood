@@ -6,7 +6,7 @@ priv fn assert_texts(cases: [(engine.database.Error, str)]) needs { std.test.Ass
 
 test "parse and transaction errors" {
     assert_texts([
-        (.Parse(engine.parser.ParseError { at: 9, line: 1, column: 10, message: "expected FROM, found FORM" }), "line 1, column 10: expected FROM, found FORM"),
+        (.Parse(engine.parser.Error { at: 9, line: 1, column: 10, message: "expected FROM, found FORM" }), "line 1, column 10: expected FROM, found FORM"),
         (.Transaction("no transaction is open"), "no transaction is open"),
     ])
 }

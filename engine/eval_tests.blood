@@ -8,13 +8,13 @@ priv fn parsed(sql: str) -> engine.ast.Expr {
 }
 
 /// What the expression `sql` gives without a row.
-priv fn value(sql: str) -> engine.value.Value fails { engine.exec.ExecError } {
+priv fn value(sql: str) -> engine.value.Value fails { engine.exec.Error } {
     let scope = Scope {}
     scope.bind(parsed(sql))?.eval([])?
 }
 
 /// Checks that each expression on the left gives what the one on the right does.
-priv fn assert_values(cases: [(str, engine.value.Value)]) needs { std.test.Asserts } fails { engine.exec.ExecError } {
+priv fn assert_values(cases: [(str, engine.value.Value)]) needs { std.test.Asserts } fails { engine.exec.Error } {
     for (sql, want) in cases { std.test.assert_eq(sql, value(sql)?, want) }
 }
 
@@ -58,12 +58,12 @@ test "arithmetic edges" {
         "9223372036854775807 * 2"
         "-(-9223372036854775808)"
         "-9223372036854775808 / -1"
-    ] { assert (try value(sql)) is .Err(engine.exec.ExecError.Overflow) }
+    ] { assert (try value(sql)) is .Err(engine.exec.Error.Overflow) }
 }
 
 test "text takes no part in arithmetic or logic" {
     for sql in ["'1' + 1", "1 - '1'", "'a' * 2.0", "-('1')", "'a' AND 1", "0 OR 'a'", "NOT 'a'", "1 LIKE '1'", "'1' LIKE 1"] {
-        assert (try value(sql)) is .Err(engine.exec.ExecError.Misuse(_))
+        assert (try value(sql)) is .Err(engine.exec.Error.Misuse(_))
     }
 }
 
@@ -91,7 +91,7 @@ test "comparison" {
 test "text cannot be compared with a number" {
     for op in ["=", "==", "!=", "<>", "<", "<=", ">", ">="] {
         for (l, r) in [("'3'", "3"), ("3", "'3'"), ("'a'", "2.5"), ("2.5", "''")] {
-            assert (try value("$l $op $r")) is .Err(engine.exec.ExecError.Misuse("cannot compare TEXT with a number"))
+            assert (try value("$l $op $r")) is .Err(engine.exec.Error.Misuse("cannot compare TEXT with a number"))
         }
         assert_values([("NULL $op 'a'", .Null), ("'a' $op NULL", .Null), ("NULL $op 1", .Null), ("1 $op NULL", .Null)])?
     }
@@ -116,7 +116,7 @@ test "AND and OR stop at the side that decides" {
         ("0 AND 9223372036854775807 + 1", .Int(0))
         ("1 OR 9223372036854775807 + 1", .Int(1))
     ])?
-    assert (try value("NULL AND 9223372036854775807 + 1")) is .Err(engine.exec.ExecError.Overflow)
+    assert (try value("NULL AND 9223372036854775807 + 1")) is .Err(engine.exec.Error.Overflow)
 }
 
 test "like matches % and _" {
@@ -154,10 +154,10 @@ test "columns are found by name" {
         assert scope.bind(parsed(sql))? == .Slot(slot)
     }
     for (sql, name) in [("nope", "nope"), ("c.total", "c.total"), ("x.id", "x.id")] {
-        let .Err(engine.exec.ExecError.NoSuchColumn(got)) = try scope.bind(parsed(sql)) else { fail std.NotFound {} }
+        let .Err(engine.exec.Error.NoSuchColumn(got)) = try scope.bind(parsed(sql)) else { fail std.NotFound {} }
         assert got == name
     }
-    assert (try scope.bind(parsed("id + 1"))) is .Err(engine.exec.ExecError.AmbiguousColumn("id"))
+    assert (try scope.bind(parsed("id + 1"))) is .Err(engine.exec.Error.AmbiguousColumn("id"))
     assert scope.bind(parsed("c.id + total"))?.eval([.Int(2), .Null, .Int(5)])? == .Int(7)
 }
 
@@ -173,23 +173,23 @@ test "types are checked without a row" {
     for sql in [
         "s = 1", "i < 'a'", "r >= s", "s + 1", "i * s", "-s", "NOT s", "s AND 1", "0 AND s", "1 OR s", "s LIKE 1", "i LIKE s", "(s + 1) IS NULL"
         "(i = 1) LIKE 'a'", "(i AND NULL) LIKE 'a'", "(i / 0) = s", "SUM(s)", "AVG(s)", "COUNT(-s)", "MIN(s) + 1", "MAX(i) = 'a'", "COUNT(s) LIKE 'a'"
-    ] { assert (try scope.bind(parsed(sql))) is .Err(engine.exec.ExecError.Misuse(_)) }
+    ] { assert (try scope.bind(parsed(sql))) is .Err(engine.exec.Error.Misuse(_)) }
     for sql in [
         "i = r", "s = 'a'", "s < NULL", "s + NULL", "-(NULL)", "NULL LIKE s", "NULL AND i", "(i - i) / (r - r)", "i + 9223372036854775807 + 1"
         "s IS NULL AND i", "(NULL + 1) = s", "MIN(s) = 'a'", "SUM(i) + AVG(r) + COUNT(s)", "MAX(s) LIKE 'a'", "SUM(NULL)"
     ] { let _ = scope.bind(parsed(sql))? }
     let _ = scope.bind(parsed("s"))?
-    assert (try scope.bind_condition(parsed("s"))) is .Err(engine.exec.ExecError.Misuse("a condition needs a number, not text"))
+    assert (try scope.bind_condition(parsed("s"))) is .Err(engine.exec.Error.Misuse("a condition needs a number, not text"))
     let _ = scope.bind_condition(parsed("NULL"))?
 }
 
 test "aggregates are collected where they are allowed" {
     let scope = Scope { columns: [ScopeColumn { table: "t", name: "a", kind: .Integer }] }
-    assert (try scope.bind(parsed("SUM(a)"))) is .Err(engine.exec.ExecError.Misuse(_))
+    assert (try scope.bind(parsed("SUM(a)"))) is .Err(engine.exec.Error.Misuse(_))
     scope.aggregates = .Some([])
     assert scope.bind(parsed("SUM(a) + COUNT(*)"))? == .Binary { op: .Add, l: Box.new(.Slot(1)), r: Box.new(.Slot(2)) }
     assert scope.aggregates == .Some([Aggregate { f: .Sum, arg: .Some(.Slot(0)) }, Aggregate { f: .Count, arg: .None }])
-    assert (try scope.bind(parsed("SUM(1 + MAX(a))"))) is .Err(engine.exec.ExecError.Misuse(_))
+    assert (try scope.bind(parsed("SUM(1 + MAX(a))"))) is .Err(engine.exec.Error.Misuse(_))
 }
 
 test "to_sql writes an expression as it could have been typed" {

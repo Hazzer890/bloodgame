@@ -4,7 +4,7 @@ namespace engine.wal
 priv fn image(byte: u8) -> Vec<u8> { Vec.filled(engine.pager.PAGE_SIZE, byte) }
 
 /// The committed image of `page`, or nothing if the log has none.
-priv fn read(log: Wal, page: u32) -> Vec<u8> needs { engine.disk.Disk } fails { engine.disk.DiskError } {
+priv fn read(log: Wal, page: u32) -> Vec<u8> needs { engine.disk.Disk } fails { engine.disk.Error } {
     let bytes = std.bytes.Bytes.new()
     let found = log.read(page, mut bytes)?
     assert found == !bytes.is_empty()

@@ -102,7 +102,7 @@ priv const AGGREGATES: [(str, engine.ast.AggregateFn); 5] = [
 
 /// SQL that could not be parsed, and the token that was at fault.
 @derive(Eq, Show)
-pub struct ParseError {
+pub struct Error {
     /// The byte offset of the token.
     pub at: u64
     /// Counts from 1.
@@ -124,7 +124,7 @@ priv struct Parser {
 }
 
 /// Parses a script: zero or more statements separated by `;`.
-pub fn parse(sql: str) -> Vec<engine.ast.Statement> fails { ParseError } {
+pub fn parse(sql: str) -> Vec<engine.ast.Statement> fails { Error } {
     let p = Parser { sql, token: engine.lexer.next_token(sql, 0) }
     let script = []
     loop {
@@ -135,7 +135,7 @@ pub fn parse(sql: str) -> Vec<engine.ast.Statement> fails { ParseError } {
     }
 }
 
-priv fn Parser.statement(mut p: Parser) -> engine.ast.Statement fails { ParseError } {
+priv fn Parser.statement(mut p: Parser) -> engine.ast.Statement fails { Error } {
     if p.eat("SELECT") { return .Select(p.select()?) }
     if p.eat("INSERT") { return p.insert()? }
     if p.eat("UPDATE") { return p.update()? }
@@ -168,7 +168,7 @@ priv fn Parser.statement(mut p: Parser) -> engine.ast.Statement fails { ParseErr
     transaction
 }
 
-priv fn Parser.create_table(mut p: Parser) -> engine.ast.Statement fails { ParseError } {
+priv fn Parser.create_table(mut p: Parser) -> engine.ast.Statement fails { Error } {
     let name = p.name("a table name")?
     p.expect("(")?
     let columns = p.list { mut p => p.column_definition()? }
@@ -176,7 +176,7 @@ priv fn Parser.create_table(mut p: Parser) -> engine.ast.Statement fails { Parse
     .CreateTable { name, columns }
 }
 
-priv fn Parser.column_definition(mut p: Parser) -> engine.catalog.Column fails { ParseError } {
+priv fn Parser.column_definition(mut p: Parser) -> engine.catalog.Column fails { Error } {
     p.refuse(["CHECK", "CONSTRAINT", "FOREIGN", "UNIQUE"])?
     if p.at("PRIMARY") { fail p.refusal("a table-level PRIMARY KEY is not supported, put it on the column") }
     let name = p.name("a column name")?
@@ -203,7 +203,7 @@ priv fn Parser.column_definition(mut p: Parser) -> engine.catalog.Column fails {
     }
 }
 
-priv fn Parser.create_index(mut p: Parser) -> engine.ast.Statement fails { ParseError } {
+priv fn Parser.create_index(mut p: Parser) -> engine.ast.Statement fails { Error } {
     let name = p.name("an index name")?
     p.expect("ON")?
     let table = p.name("a table name")?
@@ -214,7 +214,7 @@ priv fn Parser.create_index(mut p: Parser) -> engine.ast.Statement fails { Parse
     .CreateIndex { name, table, column }
 }
 
-priv fn Parser.insert(mut p: Parser) -> engine.ast.Statement fails { ParseError } {
+priv fn Parser.insert(mut p: Parser) -> engine.ast.Statement fails { Error } {
     p.expect("INTO")?
     let table = p.name("a table name")?
     let columns = []
@@ -232,7 +232,7 @@ priv fn Parser.insert(mut p: Parser) -> engine.ast.Statement fails { ParseError 
     .Insert { table, columns, rows }
 }
 
-priv fn Parser.update(mut p: Parser) -> engine.ast.Statement fails { ParseError } {
+priv fn Parser.update(mut p: Parser) -> engine.ast.Statement fails { Error } {
     let table = p.name("a table name")?
     p.expect("SET")?
     let sets = p.list { mut p =>
@@ -243,7 +243,7 @@ priv fn Parser.update(mut p: Parser) -> engine.ast.Statement fails { ParseError 
     .Update { table, sets, filter: p.filter()? }
 }
 
-priv fn Parser.select(mut p: Parser) -> engine.ast.Select fails { ParseError } {
+priv fn Parser.select(mut p: Parser) -> engine.ast.Select fails { Error } {
     let select = engine.ast.Select { items: p.list { mut p => p.select_item()? } }
     if p.eat("FROM") {
         select.from = .Some(p.table_ref()?)
@@ -280,34 +280,34 @@ priv fn Parser.select(mut p: Parser) -> engine.ast.Select fails { ParseError } {
     select
 }
 
-priv fn Parser.select_item(mut p: Parser) -> engine.ast.SelectItem fails { ParseError } {
+priv fn Parser.select_item(mut p: Parser) -> engine.ast.SelectItem fails { Error } {
     if p.eat("*") { return .Star }
     .Expr { e: p.expr()?, alias: p.alias()? }
 }
 
-priv fn Parser.table_ref(mut p: Parser) -> engine.ast.TableRef fails { ParseError } {
+priv fn Parser.table_ref(mut p: Parser) -> engine.ast.TableRef fails { Error } {
     if p.at("(") { fail p.refusal("a subquery or parenthesis in FROM is not supported") }
     engine.ast.TableRef { name: p.name("a table name")?, alias: p.alias()? }
 }
 
-priv fn Parser.alias(mut p: Parser) -> Option<str> fails { ParseError } {
+priv fn Parser.alias(mut p: Parser) -> Option<str> fails { Error } {
     if p.eat("AS") || p.at_name() { .Some(p.name("an alias")?) } else { .None }
 }
 
 /// The optional `WHERE` clause.
-priv fn Parser.filter(mut p: Parser) -> Option<engine.ast.Expr> fails { ParseError } {
+priv fn Parser.filter(mut p: Parser) -> Option<engine.ast.Expr> fails { Error } {
     if p.eat("WHERE") { .Some(p.expr()?) } else { .None }
 }
 
-priv fn Parser.exprs(mut p: Parser) -> Vec<engine.ast.Expr> fails { ParseError } { p.list { mut p => p.expr()? } }
+priv fn Parser.exprs(mut p: Parser) -> Vec<engine.ast.Expr> fails { Error } { p.list { mut p => p.expr()? } }
 
-priv fn Parser.expr(mut p: Parser) -> engine.ast.Expr fails { ParseError } {
+priv fn Parser.expr(mut p: Parser) -> engine.ast.Expr fails { Error } {
     if p.depth == 0 { p.operators = 0 }
     p.operation(1)?
 }
 
 /// Parses an operand and every operator after it whose level is at least `level`.
-priv fn Parser.operation(mut p: Parser, level: u64) -> engine.ast.Expr fails { ParseError } {
+priv fn Parser.operation(mut p: Parser, level: u64) -> engine.ast.Expr fails { Error } {
     let left = p.operand()?
     loop {
         if level <= engine.ast.EQUALITY && p.at("IS") {
@@ -339,14 +339,14 @@ priv fn Parser.operator(p: Parser, level: u64) -> Option<u64> {
 }
 
 /// Steps past the current token as one more operator of the expression.
-priv fn Parser.step_operator(mut p: Parser) fails { ParseError } {
+priv fn Parser.step_operator(mut p: Parser) fails { Error } {
     if p.operators == MAX_OPERATORS { fail p.refusal("the expression has more than $MAX_OPERATORS operators") }
     p.operators += 1
     p.advance()
 }
 
 /// Parses whatever can stand on one side of an operator. All recursion passes through here.
-priv fn Parser.operand(mut p: Parser) -> engine.ast.Expr fails { ParseError } {
+priv fn Parser.operand(mut p: Parser) -> engine.ast.Expr fails { Error } {
     if p.depth == MAX_DEPTH { fail p.refusal("the expression is nested more than $MAX_DEPTH deep") }
     p.depth += 1
     let e = p.operand_at_depth()?
@@ -354,7 +354,7 @@ priv fn Parser.operand(mut p: Parser) -> engine.ast.Expr fails { ParseError } {
     e
 }
 
-priv fn Parser.operand_at_depth(mut p: Parser) -> engine.ast.Expr fails { ParseError } {
+priv fn Parser.operand_at_depth(mut p: Parser) -> engine.ast.Expr fails { Error } {
     p.refuse(["CASE", "DISTINCT", "EXISTS"])?
     if p.eat("NOT") { return .Unary { op: .Not, e: Box.new(p.operation(engine.ast.EQUALITY)?) } }
     let negative = p.eat("-")
@@ -388,7 +388,7 @@ priv fn Parser.operand_at_depth(mut p: Parser) -> engine.ast.Expr fails { ParseE
     }
 }
 
-priv fn Parser.column_or_aggregate(mut p: Parser) -> engine.ast.Expr fails { ParseError } {
+priv fn Parser.column_or_aggregate(mut p: Parser) -> engine.ast.Expr fails { Error } {
     let start = p.token
     let name = p.name("an expression")?
     if p.eat(".") { return .Column { table: .Some(name), name: p.name("a column name")? } }
@@ -414,7 +414,7 @@ priv fn Parser.list<T>(mut p: Parser, item: (mut Parser) -> T fails E) -> Vec<T>
 }
 
 /// Reads a name. `what` says in an error what it was to name.
-priv fn Parser.name(mut p: Parser, what: str) -> str fails { ParseError } {
+priv fn Parser.name(mut p: Parser, what: str) -> str fails { Error } {
     if !p.at_name() {
         if !(p.token.kind is .Word) { fail p.expected(what) }
         fail p.refusal("expected $what, found the reserved word ${p.text()}, which needs double quotes to be a name")
@@ -448,16 +448,16 @@ priv fn Parser.eat(mut p: Parser, spelling: str) -> bool {
     found
 }
 
-priv fn Parser.expect(mut p: Parser, spelling: str) fails { ParseError } {
+priv fn Parser.expect(mut p: Parser, spelling: str) fails { Error } {
     if !p.eat(spelling) { fail p.expected(spelling) }
 }
 
 /// Reads the `)` after a [[Parser.list]].
-priv fn Parser.close_list(mut p: Parser) fails { ParseError } { if !p.eat(")") { fail p.expected(", or )") } }
+priv fn Parser.close_list(mut p: Parser) fails { Error } { if !p.eat(")") { fail p.expected(", or )") } }
 
 /// Fails if the current token is one of `words` from [[UNSUPPORTED]]. This names the feature where
 /// [[Parser.name]] would take the word for a name that lacks its quotes.
-priv fn Parser.refuse(p: Parser, words: [str]) fails { ParseError } {
+priv fn Parser.refuse(p: Parser, words: [str]) fails { Error } {
     if words.any({ w => p.at(w) }) && p.unsupported() is .Some(feature) { fail p.refusal("$feature is not supported") }
 }
 
@@ -473,7 +473,7 @@ priv fn Parser.unsupported(p: Parser) -> Option<str> {
 }
 
 /// The error for a current token that no rule accepts, where `what` would have been right.
-priv fn Parser.expected(p: Parser, what: str) -> ParseError {
+priv fn Parser.expected(p: Parser, what: str) -> Error {
     let found = excerpt(p.text())
     p.refusal(match p.token.kind {
         .Unterminated => "this quote is never closed"
@@ -489,12 +489,12 @@ priv fn excerpt(text: view str) -> str {
 }
 
 /// An error at the current token.
-priv fn Parser.refusal(p: Parser, message: str) -> ParseError { p.refusal_at(p.token, message) }
+priv fn Parser.refusal(p: Parser, message: str) -> Error { p.refusal_at(p.token, message) }
 
-priv fn Parser.refusal_at(p: Parser, token: engine.lexer.Token, message: str) -> ParseError {
+priv fn Parser.refusal_at(p: Parser, token: engine.lexer.Token, message: str) -> Error {
     let before = p.sql[..token.from]
     let line_start = std.bytes.rfind_byte(before, '\n').map({ move i => i + 1 }) ?? 0
-    ParseError {
+    Error {
         at: token.from
         line: std.bytes.count_byte(before, '\n') + 1
         column: token.from - line_start + 1

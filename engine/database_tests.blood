@@ -44,7 +44,7 @@ priv fn assert_answers(mut db: Database, cases: [(str, str)]) needs { engine.dis
 }
 
 /// Every entry of `t` as text, in order.
-priv fn entries(mut db: Database, t: engine.btree.Tree) -> Vec<(Vec<u8>, Vec<u8>)> needs { engine.disk.Disk } fails { engine.btree.TreeError } {
+priv fn entries(mut db: Database, t: engine.btree.Tree) -> Vec<(Vec<u8>, Vec<u8>)> needs { engine.disk.Disk } fails { engine.btree.Error } {
     let found = []
     let key = std.bytes.Bytes.new()
     let value = std.bytes.Bytes.new()
@@ -55,7 +55,7 @@ priv fn entries(mut db: Database, t: engine.btree.Tree) -> Vec<(Vec<u8>, Vec<u8>
 
 /// The schema and every row, read without an index. Checks on the way that the schema in memory is the
 /// stored one, and that each index holds exactly the values of its table.
-priv fn dump(mut db: Database) -> str needs { engine.disk.Disk } fails { engine.btree.TreeError, engine.catalog.SchemaError, engine.record.Corrupt } {
+priv fn dump(mut db: Database) -> str needs { engine.disk.Disk } fails { engine.btree.Error, engine.catalog.Error, engine.record.Corrupt } {
     let tables = engine.catalog.Catalog.load(mut db.pager)?.tables
     assert db.catalog.tables == tables
     let out = ""
@@ -77,7 +77,7 @@ priv fn dump(mut db: Database) -> str needs { engine.disk.Disk } fails { engine.
 priv layer FailingSync(from: u64, to: u64): engine.disk.Disk needs { engine.disk.Disk } {
     let calls: Shared<Mutex<u64>> = Shared.new_mutex(0)
 
-    fn sync(file: engine.disk.File) fails { engine.disk.DiskError } {
+    fn sync(file: engine.disk.File) fails { engine.disk.Error } {
         let call = Shared.with_mutex(calls) { mut n =>
             n += 1
             n - 1
@@ -456,7 +456,7 @@ test "EXPLAIN returns plan lines" {
 test "each error kind is reachable" {
     provide { engine.disk.Disk.Memory } {
         let db = open_books()?
-        assert (try db.run("SELEC 1")) is .Err(.Parse(engine.parser.ParseError { line: 1, column: 1, .. }))
+        assert (try db.run("SELEC 1")) is .Err(.Parse(engine.parser.Error { line: 1, column: 1, .. }))
         assert (try db.run("SELECT * FROM nope")) is .Err(.Exec(.Schema(.NoSuchTable("nope"))))
         assert (try db.run("COMMIT")) is .Err(.Transaction(_))
         assert (try Database.open("a.db")) is .Err(.Storage(.Disk(.Locked(_))))

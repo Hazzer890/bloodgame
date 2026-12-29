@@ -41,7 +41,7 @@ pub struct Wal {
 
 /// Opens or creates the log at `path` and replays it. Changes nothing in it: a torn tail stays until
 /// `discard_tail` or the first `append`.
-pub fn Wal.open(path: str) -> Wal needs { engine.disk.Disk } fails { engine.disk.DiskError } {
+pub fn Wal.open(path: str) -> Wal needs { engine.disk.Disk } fails { engine.disk.Error } {
     let file = engine.disk.Disk.open(path, true)?
     errdefer engine.disk.Disk.close(file)
     let log = Wal { file, frame: std.bytes.Bytes.with_capacity(FRAME_SIZE), latest: Map.new(), tail: [] }
@@ -65,7 +65,7 @@ pub fn Wal.pages(log: Wal) -> [u32] { log.latest.keys_view() }
 pub fn Wal.contains(log: Wal, page: u32) -> bool { log.latest.contains(page) }
 
 /// Appends the newest committed image of `page` to `into`, or returns `false` if there is none.
-pub fn Wal.read(log: Wal, page: u32, mut into: std.bytes.Bytes) -> bool needs { engine.disk.Disk } fails { engine.disk.DiskError } {
+pub fn Wal.read(log: Wal, page: u32, mut into: std.bytes.Bytes) -> bool needs { engine.disk.Disk } fails { engine.disk.Error } {
     let .Some(at) = log.latest.get_cloned(page) else { return false }
     let _ = engine.disk.Disk.read_at(log.file, at * FRAME_SIZE + PAGE_AT, engine.pager.PAGE_SIZE, mut into)?
     true
@@ -73,7 +73,7 @@ pub fn Wal.read(log: Wal, page: u32, mut into: std.bytes.Bytes) -> bool needs { 
 
 /// Writes a frame after the last one. `commit` marks the end of a transaction, which `sync` then
 /// makes durable and visible to `read`. The first frame of a transaction finishes a cut that failed.
-pub fn Wal.append(mut log: Wal, page: u32, data: [u8], commit: bool) needs { engine.disk.Disk } fails { engine.disk.DiskError } {
+pub fn Wal.append(mut log: Wal, page: u32, data: [u8], commit: bool) needs { engine.disk.Disk } fails { engine.disk.Error } {
     // A cut has to last before new frames land. Otherwise a power loss could keep some old frames,
     // and replaying those would undo commits already in the database file.
     if log.tail.is_empty() { log.discard_tail()? }
@@ -92,7 +92,7 @@ pub fn Wal.append(mut log: Wal, page: u32, data: [u8], commit: bool) needs { eng
 
 /// Makes every frame since the last commit durable. The last one must carry the commit marker. Does
 /// nothing if there are none.
-pub fn Wal.sync(mut log: Wal) needs { engine.disk.Disk } fails { engine.disk.DiskError } {
+pub fn Wal.sync(mut log: Wal) needs { engine.disk.Disk } fails { engine.disk.Error } {
     if log.tail.is_empty() { return }
     engine.disk.Disk.sync(log.file)?
     log.commit_tail()
@@ -101,7 +101,7 @@ pub fn Wal.sync(mut log: Wal) needs { engine.disk.Disk } fails { engine.disk.Dis
 
 /// Removes every frame after the last commit, for good. Until this succeeds, those frames may replay
 /// as a commit, so call it again after a failure. Does nothing if there are none.
-pub fn Wal.discard_tail(mut log: Wal) needs { engine.disk.Disk } fails { engine.disk.DiskError } {
+pub fn Wal.discard_tail(mut log: Wal) needs { engine.disk.Disk } fails { engine.disk.Error } {
     log.tail.clear()
     log.checksum = log.committed_checksum
     if !log.uncut { return }
@@ -113,7 +113,7 @@ pub fn Wal.discard_tail(mut log: Wal) needs { engine.disk.Disk } fails { engine.
 /// Empties the log for good. Every image in it must already be durable in the database file. A
 /// failure leaves the log empty with its cut unfinished. Losing that cut to a crash is harmless,
 /// since replaying the whole log again changes nothing.
-pub fn Wal.reset(mut log: Wal) needs { engine.disk.Disk } fails { engine.disk.DiskError } {
+pub fn Wal.reset(mut log: Wal) needs { engine.disk.Disk } fails { engine.disk.Error } {
     // Forget the frames first. The disk may empty the file and still report a failure, and a frame
     // written after the old ones would then sit behind a gap that replay cannot cross.
     log.latest.clear()
@@ -124,7 +124,7 @@ pub fn Wal.reset(mut log: Wal) needs { engine.disk.Disk } fails { engine.disk.Di
 }
 
 /// Takes in the next frame, or returns `false` if it is missing, short or fails its checksum.
-priv fn Wal.replay_frame(mut log: Wal) -> bool needs { engine.disk.Disk } fails { engine.disk.DiskError } {
+priv fn Wal.replay_frame(mut log: Wal) -> bool needs { engine.disk.Disk } fails { engine.disk.Error } {
     let at = log.committed + log.tail.len()
     log.frame.clear()
     if engine.disk.Disk.read_at(log.file, at * FRAME_SIZE, FRAME_SIZE, mut log.frame)? < FRAME_SIZE { return false }

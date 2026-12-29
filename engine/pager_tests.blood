@@ -1,18 +1,18 @@
 namespace engine.pager
 
 /// Fills page `id` with `byte`.
-priv fn fill(mut p: Pager, id: PageId, byte: u8) needs { engine.disk.Disk } fails { PagerError } {
+priv fn fill(mut p: Pager, id: PageId, byte: u8) needs { engine.disk.Disk } fails { Error } {
     let bytes = p.write(id)?
     std.slice.fill(mut bytes, byte)
 }
 
 /// Whether page `id` holds only `byte`.
-priv fn is_filled(mut p: Pager, id: PageId, byte: u8) -> bool needs { engine.disk.Disk } fails { PagerError } {
+priv fn is_filled(mut p: Pager, id: PageId, byte: u8) -> bool needs { engine.disk.Disk } fails { Error } {
     p.read(id)? == Vec.filled(PAGE_SIZE, byte)
 }
 
 /// Commits `count` new pages, each filled with `byte`, and returns them.
-priv fn commit_pages(mut p: Pager, count: u64, byte: u8) -> Vec<PageId> needs { engine.disk.Disk } fails { PagerError } {
+priv fn commit_pages(mut p: Pager, count: u64, byte: u8) -> Vec<PageId> needs { engine.disk.Disk } fails { Error } {
     p.begin()?
     let ids = []
     for _ in 0..count {
@@ -26,7 +26,7 @@ priv fn commit_pages(mut p: Pager, count: u64, byte: u8) -> Vec<PageId> needs { 
 
 /// Commits two pages of 1s to a new database, then overwrites both with 2s and adds a third page.
 /// Returns the log length after each commit, in bytes.
-priv fn commit_twice(path: str) -> (u64, u64) needs { engine.disk.Disk } fails { PagerError } {
+priv fn commit_twice(path: str) -> (u64, u64) needs { engine.disk.Disk } fails { Error } {
     let p = Pager.open(path, Options {})?
     let ids = commit_pages(mut p, 2, 1)?
     let first = p.log.len() * engine.wal.FRAME_SIZE
@@ -39,7 +39,7 @@ priv fn commit_twice(path: str) -> (u64, u64) needs { engine.disk.Disk } fails {
 
 /// Whether `path` reopens to exactly the first commit of `commit_twice`, and still takes commits
 /// that last.
-priv fn recovers_first_commit(path: str) -> bool needs { engine.disk.Disk, engine.disk.MemoryControl } fails { PagerError } {
+priv fn recovers_first_commit(path: str) -> bool needs { engine.disk.Disk, engine.disk.MemoryControl } fails { Error } {
     let p = Pager.open(path, Options {})?
     let first = p.page_count() == 3 && is_filled(mut p, PageId { n: 2 }, 1)? && is_filled(mut p, PageId { n: 3 }, 1)?
     let added = commit_pages(mut p, 1, 9)?
@@ -49,7 +49,7 @@ priv fn recovers_first_commit(path: str) -> bool needs { engine.disk.Disk, engin
 }
 
 /// Replaces what is in the file at `path`.
-priv fn overwrite(path: str, data: [u8]) needs { engine.disk.Disk } fails { engine.disk.DiskError } {
+priv fn overwrite(path: str, data: [u8]) needs { engine.disk.Disk } fails { engine.disk.Error } {
     let file = engine.disk.Disk.open(path, true)?
     engine.disk.Disk.truncate(file, 0)?
     engine.disk.Disk.write_at(file, 0, data)?
@@ -440,17 +440,17 @@ priv enum Outcome {
 priv layer Faulty(move script: Vec<Outcome>): engine.disk.Disk needs { engine.disk.Disk } {
     let calls: Shared<Mutex<u64>> = Shared.new_mutex(0)
 
-    fn write_at(file: engine.disk.File, offset: u64, data: [u8]) fails { engine.disk.DiskError } {
+    fn write_at(file: engine.disk.File, offset: u64, data: [u8]) fails { engine.disk.Error } {
         let outcome = next_outcome(script, calls)
         if outcome != .Fails { engine.disk.Disk.write_at(file, offset, data)? }
         outcome.finish()?
     }
-    fn sync(file: engine.disk.File) fails { engine.disk.DiskError } {
+    fn sync(file: engine.disk.File) fails { engine.disk.Error } {
         let outcome = next_outcome(script, calls)
         if outcome != .Fails { engine.disk.Disk.sync(file)? }
         outcome.finish()?
     }
-    fn truncate(file: engine.disk.File, len: u64) fails { engine.disk.DiskError } {
+    fn truncate(file: engine.disk.File, len: u64) fails { engine.disk.Error } {
         let outcome = next_outcome(script, calls)
         if outcome != .Fails { engine.disk.Disk.truncate(file, len)? }
         outcome.finish()?
@@ -465,13 +465,13 @@ priv fn next_outcome(script: [Outcome], calls: Shared<Mutex<u64>>) -> Outcome {
     }
 }
 
-priv fn Outcome.finish(o: Outcome) fails { engine.disk.DiskError } {
+priv fn Outcome.finish(o: Outcome) fails { engine.disk.Error } {
     if o != .Works { fail .Io { path: "", detail: "injected failure" } }
 }
 
 /// A database whose page 2 is committed as 5s and checkpointed, with an open transaction that has
 /// changed it to 6s.
-priv fn open_changed(path: str) -> Pager needs { engine.disk.Disk } fails { PagerError } {
+priv fn open_changed(path: str) -> Pager needs { engine.disk.Disk } fails { Error } {
     let p = Pager.open(path, Options {})?
     let ids = commit_pages(mut p, 1, 5)?
     p.checkpoint()?

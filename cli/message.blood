@@ -14,7 +14,7 @@ pub fn text(e: engine.database.Error) -> str {
     })
 }
 
-priv fn exec_text(e: engine.exec.ExecError) -> str {
+priv fn exec_text(e: engine.exec.Error) -> str {
     match e {
         .Schema(cause) => schema_text(cause)
         .NoSuchColumn(name) => "no such column: $name"
@@ -24,7 +24,7 @@ priv fn exec_text(e: engine.exec.ExecError) -> str {
     }
 }
 
-priv fn schema_text(e: engine.catalog.SchemaError) -> str {
+priv fn schema_text(e: engine.catalog.Error) -> str {
     match e {
         .Tree(cause) => tree_text(cause)
         .TableExists(name) => "table already exists: $name"
@@ -52,7 +52,7 @@ priv fn need_text(kind: engine.value.ColumnType) -> str {
     }
 }
 
-priv fn tree_text(e: engine.btree.TreeError) -> str {
+priv fn tree_text(e: engine.btree.Error) -> str {
     match e {
         .Pager(cause) => storage_text(cause)
         .TooLarge { bytes, max } => "a name or an indexed value is too long: its entry takes $bytes bytes, and the limit is $max"
@@ -61,7 +61,7 @@ priv fn tree_text(e: engine.btree.TreeError) -> str {
     }
 }
 
-priv fn storage_text(e: engine.pager.PagerError) -> str {
+priv fn storage_text(e: engine.pager.Error) -> str {
     match e {
         .NotADatabase(path) => "$path is not a database"
         .Corrupt { page, what } => "the database is damaged at page $page: $what"
@@ -72,7 +72,7 @@ priv fn storage_text(e: engine.pager.PagerError) -> str {
     }
 }
 
-priv fn disk_text(e: engine.disk.DiskError) -> str {
+priv fn disk_text(e: engine.disk.Error) -> str {
     match e {
         .NotFound(path) => "no such file or directory: $path"
         .Locked(path) => "database is locked by another process: $path"

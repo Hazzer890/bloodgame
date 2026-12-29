@@ -15,7 +15,7 @@ priv fn typed(input: str, code: u8 = 0) -> str needs { engine.disk.Disk, std.sys
 priv layer FailingSync(works: u64): engine.disk.Disk needs { engine.disk.Disk } {
     let left: Shared<Mutex<u64>> = Shared.new_mutex(works)
 
-    fn sync(file: engine.disk.File) fails { engine.disk.DiskError } {
+    fn sync(file: engine.disk.File) fails { engine.disk.Error } {
         Shared.with_mutex(left) { mut n =>
             if n == 0 { fail .Io { path: "a.db-wal", detail: "injected failure" } }
             n -= 1
