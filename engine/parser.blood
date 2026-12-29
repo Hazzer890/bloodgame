@@ -37,7 +37,10 @@
 /// Words match in any ASCII case. A name is a bare word that is not a keyword, or anything in double
 /// quotes. Type names, aggregates, `KEY` and `TRANSACTION` are not keywords, so columns may be called
 /// `text` or `count`, as in SQLite. `NOT` may also begin the right side of any operator. A byte order
-/// mark before the script is skipped.
+/// mark counts as white space.
+///
+/// `IS NULL` must be in parentheses to be the left side of an operator that binds tighter than `IS`.
+/// SQLite reads `a IS NULL < b` as `a IS (NULL < b)`, which has no place in [[engine.ast]].
 namespace engine.parser
 
 /// How deep an expression may nest. Parsing recurses, so this keeps the stack bounded.
@@ -50,8 +53,6 @@ priv const MAX_OPERATORS: u64 = 1000
 /// How many bytes of a token an error quotes.
 priv const MAX_QUOTED: u64 = 40
 
-priv const BYTE_ORDER_MARK: str = "\u{FEFF}"
-
 /// Words that cannot be bare names, besides those in [[UNSUPPORTED]].
 priv const KEYWORDS: [str; 35] = [
     "AND", "AS", "ASC", "BEGIN", "BY", "COMMIT", "CREATE", "DELETE", "DESC", "DROP", "EXPLAIN", "FROM"
@@ -61,12 +62,13 @@ priv const KEYWORDS: [str; 35] = [
 
 /// Keywords of SQL that this engine leaves out, and what each is part of. No rule accepts them, so
 /// they always end in an error, which names the feature unless a name was expected.
-priv const UNSUPPORTED: [(str, str); 29] = [
+priv const UNSUPPORTED: [(str, str); 30] = [
     ("ALTER", "ALTER TABLE")
     ("BETWEEN", "BETWEEN")
     ("CASE", "CASE")
     ("CHECK", "CHECK")
     ("COLLATE", "COLLATE")
+    ("CONSTRAINT", "CONSTRAINT")
     ("CROSS", "CROSS JOIN")
     ("DEFAULT", "DEFAULT")
     ("DISTINCT", "DISTINCT")
@@ -144,8 +146,7 @@ priv struct Parser {
 
 /// Parses a script: zero or more statements separated by `;`.
 pub fn parse(sql: str) -> Vec<engine.ast.Statement> fails { ParseError } {
-    let start: u64 = if sql.starts_with(BYTE_ORDER_MARK) { BYTE_ORDER_MARK.len() } else { 0 }
-    let p = Parser { sql, token: engine.lexer.next_token(sql, start) }
+    let p = Parser { sql, token: engine.lexer.next_token(sql, 0) }
     let script = []
     loop {
         while p.eat(";") {}
@@ -197,7 +198,8 @@ priv fn Parser.create_table(mut p: Parser) -> engine.ast.Statement fails { Parse
 }
 
 priv fn Parser.column_definition(mut p: Parser) -> engine.catalog.Column fails { ParseError } {
-    p.refuse(["CHECK", "FOREIGN", "UNIQUE"])?
+    p.refuse(["CHECK", "CONSTRAINT", "FOREIGN", "UNIQUE"])?
+    if p.at("PRIMARY") { fail p.refusal("a table-level PRIMARY KEY is not supported, put it on the column") }
     let name = p.name("a column name")?
     let kind: engine.value.ColumnType = if p.eat("INTEGER") {
         .Integer
@@ -333,17 +335,25 @@ priv fn Parser.operation(mut p: Parser, level: u64) -> engine.ast.Expr fails { P
             p.step_operator()?
             let negated = p.eat("NOT")
             p.expect("NULL")?
+            if p.operator(EQUALITY + 1) is .Some(_) {
+                fail p.refusal("IS with anything but NULL is not supported, put IS NULL in parentheses")
+            }
             left = .IsNull { e: Box.new(move left), negated }
             continue
         }
         let negated = level <= EQUALITY && p.eat("NOT")
         if negated && !p.at("LIKE") { fail p.expected("LIKE") }
-        let i = OPERATORS.find_index({ o => o.2 >= level && p.at(o.0) }) ?? return left
+        let i = p.operator(level) ?? return left
         p.step_operator()?
         let right = p.operation(OPERATORS[i].2 + 1)?
         left = .Binary { op: OPERATORS[i].1, l: Box.new(move left), r: Box.new(move right) }
         if negated { left = .Unary { op: .Not, e: Box.new(move left) } }
     }
+}
+
+/// Where in [[OPERATORS]] the current token is, if its level is at least `level`.
+priv fn Parser.operator(p: Parser, level: u64) -> Option<u64> {
+    OPERATORS.find_index { o => o.2 >= level && p.at(o.0) }
 }
 
 /// Steps past the current token as one more operator of the expression.

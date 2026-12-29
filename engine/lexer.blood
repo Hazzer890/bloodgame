@@ -31,7 +31,10 @@ pub struct Token {
     pub to: u64
 }
 
-/// Finds the first token at or after byte `at`, past any white space and `--` comments.
+priv const BYTE_ORDER_MARK: str = "\u{FEFF}"
+
+/// Finds the first token at or after byte `at`, past any white space, byte order marks and
+/// `--` comments.
 pub fn next_token(sql: str, at: u64) -> Token {
     let from = skip_blanks(sql, at)
     if from == sql.len() { return Token { kind: .End, from, to: from } }
@@ -60,6 +63,7 @@ pub fn unquote(token: str) -> str {
 priv fn skip_blanks(sql: str, at: u64) -> u64 {
     loop (end = at) {
         if std.text.is_ascii_space(peek(sql, end)) { continue(end + 1) }
+        if sql[end..].starts_with(BYTE_ORDER_MARK) { continue(end + BYTE_ORDER_MARK.len()) }
         if peek(sql, end) != '-' || peek(sql, end + 1) != '-' { break end }
         continue(std.bytes.find_byte(sql, end, sql.len(), '\n'))
     }

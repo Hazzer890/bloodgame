@@ -33,6 +33,8 @@ test "white space and comments separate tokens" {
     assert tokens(" \t\r\n") == ""
     assert tokens("-- only a comment") == ""
     assert tokens("a--b\nc -- d\r\n--\n--") == "Word a, Word c"
+    assert tokens("\u{FEFF}a \u{FEFF}\u{FEFF} 1") == "Word a, Number 1"
+    assert next_token(" \u{FEFF}a", 0) == Token { kind: .Word, from: 4, to: 5 }
     assert tokens("a - - b") == "Word a, Symbol -, Symbol -, Word b"
 }
 

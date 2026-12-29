@@ -189,6 +189,19 @@ test "ordering binds tighter than equality" {
     assert expression("a < b + c")? == select(binary(.Lt, column("a"), binary(.Add, column("b"), column("c"))))
 }
 
+test "is null takes no tighter operator after it" {
+    let message = "IS with anything but NULL is not supported, put IS NULL in parentheses"
+    for operator in ["<", "<=", ">", ">=", "+", "-", "*", "/"] {
+        assert refusal("SELECT a IS NULL $operator b") == "1:18 $message"
+        assert refusal("SELECT NOT a IS NOT NULL $operator b") == "1:26 $message"
+    }
+    let is_null: engine.ast.Expr = .IsNull { e: Box.new(column("a")), negated: false }
+    assert expression("(a IS NULL) < b")? == select(binary(.Lt, is_null.clone(), column("b")))
+    assert expression("a IS NULL = b")? == select(binary(.Eq, is_null.clone(), column("b")))
+    assert expression("a IS NULL AND b")? == select(binary(.And, is_null.clone(), column("b")))
+    assert expression("a IS NULL IS NULL")? == select(.IsNull { e: Box.new(is_null.clone()), negated: false })
+}
+
 test "parentheses override precedence" {
     assert expression("(1 + 2) * 3")? == select(binary(.Mul, binary(.Add, int(1), int(2)), int(3)))
     assert expression("a - (b - c)")? == select(binary(.Sub, column("a"), binary(.Sub, column("b"), column("c"))))
@@ -248,6 +261,7 @@ test "awkward text" {
     for sql in ["", "  \n", "-- hi", ";", " ; ;; -- hi\n ;"] { assert parse(sql)?.is_empty() }
     assert parse("\u{FEFF}SELECT 1")? == [select(int(1))]
     assert parse("\u{FEFF}")?.is_empty()
+    assert parse("SELECT \u{FEFF}1;\u{FEFF}")? == [select(int(1))]
     for sql in ["select 1;", "SeLeCt 1", "\nSELECT -- one\n1 -- two"] { assert parse(sql)? == [select(int(1))] }
     assert expression("'it''s'")? == select(text("it's"))
     assert expression("''")? == select(text(""))
@@ -295,6 +309,8 @@ test "errors carry line and column" {
     })
     assert refusal("SELECT 1\r\nFROM") == "2:5 expected a table name, found the end of the text"
     assert refusal("SELECT *\n\tFORM t") == "2:2 expected FROM, found FORM"
+    // A byte order mark takes up three bytes.
+    assert refusal("\u{FEFF}SELECT * FORM t") == "1:13 expected FROM, found FORM"
     assert refusal("SELECT\n") == "2:1 expected an expression, found the end of the text"
 }
 
@@ -369,6 +385,9 @@ test "unsupported syntax is named" {
         ("CREATE TABLE t (a INTEGER REFERENCES u (b))", "1:27 FOREIGN KEY is not supported")
         ("CREATE TABLE t (a TEXT, UNIQUE (a))", "1:25 UNIQUE is not supported")
         ("CREATE TABLE t (a TEXT, CHECK (a))", "1:25 CHECK is not supported")
+        ("CREATE TABLE t (a TEXT, PRIMARY KEY (a))", "1:25 a table-level PRIMARY KEY is not supported, put it on the column")
+        ("CREATE TABLE t (a TEXT, CONSTRAINT c UNIQUE (a))", "1:25 CONSTRAINT is not supported")
+        ("CREATE TABLE t (a TEXT CONSTRAINT c NOT NULL)", "1:24 CONSTRAINT is not supported")
         ("CREATE TABLE IF NOT EXISTS t (a TEXT)", "1:14 IF EXISTS is not supported")
         ("DROP INDEX IF EXISTS i", "1:12 IF EXISTS is not supported")
         ("SELECT a ISNULL FROM t", "1:10 ISNULL is not supported")
