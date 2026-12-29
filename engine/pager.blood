@@ -12,10 +12,10 @@
 ///
 /// A free page starts with the number of the next free page, or 0 on the last.
 ///
-/// A commit never touches this file. It appends the changed pages to the log at `path` + `-wal`,
-/// and is durable once the log is synced (see [[engine.wal]]). A checkpoint copies those pages here,
-/// syncs, and only then empties the log. At every moment, then, the log holds each committed page
-/// that this file might lack, and opening needs only to replay it:
+/// A commit appends the changed pages to the log at `path` + `-wal`, and is durable once the log is
+/// synced (see [[engine.wal]]). A checkpoint copies those pages here, syncs, and only then empties the
+/// log. It runs when the database closes, and before a commit that finds the log full. At every moment,
+/// then, the log holds each committed page that this file might lack, and opening needs only to replay it:
 ///
 /// | Power fails                       | Recovery finds                                          |
 /// |-----------------------------------|---------------------------------------------------------|
@@ -220,8 +220,9 @@ priv fn Pager.log_changes(mut p: Pager) needs { engine.disk.Disk } fails { engin
     p.log.sync()?
 }
 
-/// Forgets the transaction's changes and ends it. After a failed `commit` this may have to take them
-/// out of the log first. If the disk refuses, the transaction stays open to be rolled back again.
+/// Forgets the transaction's changes and ends it. After a failed `commit`, or a checkpoint that failed to
+/// empty the log, this has to finish cutting the log first. If the disk refuses, the transaction stays open
+/// to be rolled back again.
 pub fn Pager.rollback(mut p: Pager) needs { engine.disk.Disk } fails { Error } {
     if !p.in_transaction { fail .NoTransaction }
     p.log.discard_tail() catch { e => fail .Disk(e) }

@@ -1,7 +1,7 @@
 /// Runs the statements that read and write rows, against the catalog's trees.
 ///
-/// A `SELECT` pulls one joined row at a time, so a scan or a join takes no more memory than one row.
-/// Grouping keeps one row per group, and sorting keeps every row of the result.
+/// A `SELECT` pulls one joined row at a time and keeps only those of its result, which [[Rows]] holds
+/// whole. Grouping keeps one row per group, and sorting keeps every row until it has applied the `LIMIT`.
 ///
 /// `UPDATE` and `DELETE` find all their rows before they change the first. A scan breaks if its tree
 /// changes, and could also meet a row again where the update moved it to. Every write needs an open
@@ -287,7 +287,8 @@ priv fn read_groups(plan: engine.plan.Plan, grouping: engine.plan.Grouping, mut 
     // Without keys there is one group even if there are no rows, and nothing reads its columns.
     if grouping.keys.is_empty() { groups.push(Group.new(grouping, Vec.filled(grouping.start, engine.value.Value.Null))) }
     // Each key has the same place here as its group has in `groups`. The hash of `Map` has no seed, so chosen
-    // values could make this slow. `std.SecureMap` needs `std.sys.Random`, and the engine takes only `Disk` from its caller.
+    // values could make this slow. `std.SecureMap` needs `std.sys.Random`, and the engine takes only `Disk`
+    // from its caller.
     let places: Map<Vec<u8>, ()> = Map.new()
     let source = Source {}
     while source.next(plan, mut p)? {

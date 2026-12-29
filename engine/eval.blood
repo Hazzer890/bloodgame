@@ -66,8 +66,9 @@ pub fn Scope.add_table(mut s: Scope, called: str, t: engine.catalog.Table) {
     for column in t.columns { s.columns.push(ScopeColumn { table: called.clone(), name: column.name.clone(), kind: column.kind }) }
 }
 
-/// Resolves the names in `e` and checks its types. `Null` fits everywhere. After a failure `aggregates`
-/// may be incomplete.
+/// Resolves the names in `e` and checks its types. `Null` fits everywhere, and so does an operator that can
+/// give nothing else, such as `NULL + 1`. `AND` and `OR` always count as numbers, so `(NULL AND NULL) = 'a'`
+/// is refused. After a failure `aggregates` may be incomplete.
 pub fn Scope.bind(mut s: Scope, e: engine.ast.Expr) -> Expr fails { Error } {
     let bound = s.resolve(e)?
     let _ = s.sample(bound)?
@@ -101,7 +102,7 @@ priv fn Scope.resolve(mut s: Scope, e: engine.ast.Expr) -> Expr fails { Error } 
     }
 }
 
-/// A value of the type that `e` gives: 1, 1.0 or `''`, or `Null` if `e` is never anything else. Running
+/// A value of the type that `e` gives: 1, 1.0 or `''`, or `Null` as [[Scope.bind]] has it. Running
 /// the operators on samples refuses wrong types just as [[Expr.eval]] would, but on both sides of an `AND`
 /// or `OR`. Ones cannot overflow.
 priv fn Scope.sample(s: Scope, e: Expr) -> engine.value.Value fails { Error } {

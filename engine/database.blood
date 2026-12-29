@@ -1,4 +1,4 @@
-/// A small SQL database that keeps its data in one file and survives power loss.
+/// A small SQL database that keeps its data in one file, with a log beside it, and survives power loss.
 ///
 /// ```blood
 /// provide { std.sys.Host, engine.disk.Disk.Live } {
