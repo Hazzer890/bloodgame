@@ -32,6 +32,7 @@ run "blood lint" blood lint
 run "blood test" blood test
 run "engine has caps: []" no_caps
 run "only disk_live.blood names the host" no_io
+run "same answers as SQLite" python3 scripts/sqlite_diff/compare.py 1 1000
 run "end to end" sh scripts/e2e.sh
 run "kill -9" sh scripts/kill_test.sh
 run "wasm32-unknown-unknown" sh scripts/wasm_check.sh
