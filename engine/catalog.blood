@@ -161,7 +161,7 @@ pub fn Catalog.create_index(mut c: Catalog, mut p: engine.pager.Pager, name: str
         let key = std.bytes.Bytes.new()
         let data = std.bytes.Bytes.new()
         while rows.next(mut p, mut key, mut data)? {
-            let id = engine.btree.decode_row_id(key) catch { e => fail corrupt(t.tree, e.what) }
+            let id = engine.btree.decode_row_id(key) catch { e => fail engine.btree.corrupt(t.tree.root, e.what) }
             tree.insert(mut p, encoded([t.decode_row(data)?[at].clone(), .Int(id)]), b"")?
         }
         c.tables = read_tables(mut p)?
@@ -264,8 +264,8 @@ priv fn Table.next_row_id(t: Table, mut p: engine.pager.Pager) -> i64 needs { en
 
 /// Reads a stored row, which must have a value for every column.
 pub fn Table.decode_row(t: Table, data: [u8]) -> Vec<engine.value.Value> fails { engine.btree.Error } {
-    let row = engine.record.decode(data) catch { e => fail corrupt(t.tree, e.what) }
-    if row.len() != t.columns.len() { fail corrupt(t.tree, "row does not match its table") }
+    let row = engine.record.decode(data) catch { e => fail engine.btree.corrupt(t.tree.root, e.what) }
+    if row.len() != t.columns.len() { fail engine.btree.corrupt(t.tree.root, "row does not match its table") }
     row
 }
 
@@ -308,7 +308,7 @@ priv fn remove_index(mut p: engine.pager.Pager, t: Table, index: Index) needs { 
 
 /// Removes a key that only damage could have lost.
 priv fn remove_entry(mut p: engine.pager.Pager, tree: engine.btree.Tree, key: [engine.value.Value]) needs { engine.disk.Disk } fails { engine.btree.Error } {
-    if !tree.remove(mut p, encoded(key))? { fail corrupt(tree, "entry is missing") }
+    if !tree.remove(mut p, encoded(key))? { fail engine.btree.corrupt(tree.root, "entry is missing") }
 }
 
 /// Refuses columns that cannot make a table.
@@ -348,7 +348,7 @@ priv fn read_tables(mut p: engine.pager.Pager) -> Vec<Table> needs { engine.disk
     let key = std.bytes.Bytes.new()
     let value = std.bytes.Bytes.new()
     while cursor.next(mut p, mut key, mut value)? {
-        add_entry(mut tables, key, value) catch { e => fail corrupt(SCHEMA, e.what) }
+        add_entry(mut tables, key, value) catch { e => fail engine.btree.corrupt(SCHEMA.root, e.what) }
     }
     tables
 }
@@ -400,20 +400,14 @@ priv fn page_at(row: [engine.value.Value], i: u64) -> engine.pager.PageId fails 
 priv fn page_value(page: engine.pager.PageId) -> engine.value.Value { .Int(page.n.to_i64()) }
 
 priv fn type_at(row: [engine.value.Value], i: u64) -> engine.value.ColumnType fails { engine.record.Corrupt } {
-    match text_at(row, i)? {
-        "INTEGER" => .Integer
-        "REAL" => .Real
-        "TEXT" => .Text
-        _ => fail engine.record.Corrupt { what: "unknown column type" }
-    }
+    let name = text_at(row, i)?
+    let at = engine.value.COLUMN_TYPES.find_index({ t => t.0 == name }) ?? fail engine.record.Corrupt { what: "unknown column type" }
+    engine.value.COLUMN_TYPES[at].1
 }
 
 priv fn type_name(kind: engine.value.ColumnType) -> str {
-    match kind {
-        .Integer => "INTEGER"
-        .Real => "REAL"
-        .Text => "TEXT"
-    }
+    let at = engine.value.COLUMN_TYPES.find_index({ t => t.1 == kind }) ?? engine.value.COLUMN_TYPES.len()
+    engine.value.COLUMN_TYPES[at].0
 }
 
 priv fn encoded(row: [engine.value.Value]) -> std.bytes.Bytes {
@@ -421,5 +415,3 @@ priv fn encoded(row: [engine.value.Value]) -> std.bytes.Bytes {
     engine.record.encode(row, mut out)
     out
 }
-
-priv fn corrupt(tree: engine.btree.Tree, what: str) -> engine.btree.Error { .Pager(.Corrupt { page: tree.root.n, what: what.clone() }) }

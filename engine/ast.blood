@@ -112,3 +112,8 @@ pub const OPERATORS: [(str, BinaryOp, u64); 15] = [
 
 @derive(Copy, Eq, Show)
 pub enum AggregateFn { Count, Sum, Min, Max, Avg }
+
+/// How each aggregate is written.
+pub const AGGREGATES: [(str, AggregateFn); 5] = [
+    ("COUNT", .Count), ("SUM", .Sum), ("MIN", .Min), ("MAX", .Max), ("AVG", .Avg)
+]

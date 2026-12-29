@@ -357,13 +357,9 @@ priv fn push_sql(mut out: str, e: engine.ast.Expr) {
             out.push(if negated { " IS NOT NULL" } else { " IS NULL" })
         }
         .Aggregate { f, arg } => {
-            out.push(match f {
-                .Count => "COUNT("
-                .Sum => "SUM("
-                .Min => "MIN("
-                .Max => "MAX("
-                .Avg => "AVG("
-            })
+            for (name, own) in engine.ast.AGGREGATES {
+                if own == f { out.push("$name(") }
+            }
             if arg is .Some(operand) { push_sql(mut out, operand.view()) } else { out.push("*") }
             out.push(")")
         }

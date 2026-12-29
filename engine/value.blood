@@ -8,13 +8,14 @@ pub enum Value { Null, Int(i64), Real(f64), Text(str) }
 @derive(Copy, Eq, Show)
 pub enum ColumnType { Integer, Real, Text }
 
+/// How each column type is written in SQL.
+pub const COLUMN_TYPES: [(str, ColumnType); 3] = [
+    ("INTEGER", .Integer), ("REAL", .Real), ("TEXT", .Text)
+]
+
 /// A value that does not fit the type of its column.
-@derive(Eq, Show)
-pub struct TypeMismatch {
-    pub want: ColumnType
-    /// The SQL name of the type that was offered.
-    pub got: str
-}
+@derive(Copy, Eq, Show)
+pub struct TypeMismatch { pub want: ColumnType }
 
 /// A `Value` that borrows its text, so encoded values can be compared where they lie. The text need
 /// not be valid UTF-8.
@@ -70,8 +71,6 @@ pub fn coerce(move v: Value, to: ColumnType) -> Value fails { TypeMismatch } {
     match (v.as_view(), to) {
         (.Null, _) | (.Int(_), .Integer) | (.Real(_), .Real) | (.Text(_), .Text) => v
         (.Int(i), .Real) => .Real(i.to_f64())
-        (.Int(_), _) => fail TypeMismatch { want: to, got: "INTEGER" }
-        (.Real(_), _) => fail TypeMismatch { want: to, got: "REAL" }
-        (.Text(_), _) => fail TypeMismatch { want: to, got: "TEXT" }
+        _ => fail TypeMismatch { want: to }
     }
 }

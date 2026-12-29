@@ -45,14 +45,14 @@ test "compare orders Text by bytes" {
 }
 
 test "coerce rejects Text into Integer" {
-    assert (try coerce(.Text("1"), .Integer)) == .Err(TypeMismatch { want: .Integer, got: "TEXT" })
+    assert (try coerce(.Text("1"), .Integer)) == .Err(TypeMismatch { want: .Integer })
 }
 
 test "coerce rejects every other mismatch" {
-    assert (try coerce(.Real(2.0), .Integer)) == .Err(TypeMismatch { want: .Integer, got: "REAL" })
-    assert (try coerce(.Text("1.5"), .Real)) == .Err(TypeMismatch { want: .Real, got: "TEXT" })
-    assert (try coerce(.Int(1), .Text)) == .Err(TypeMismatch { want: .Text, got: "INTEGER" })
-    assert (try coerce(.Real(1.5), .Text)) == .Err(TypeMismatch { want: .Text, got: "REAL" })
+    assert (try coerce(.Real(2.0), .Integer)) == .Err(TypeMismatch { want: .Integer })
+    assert (try coerce(.Text("1.5"), .Real)) == .Err(TypeMismatch { want: .Real })
+    assert (try coerce(.Int(1), .Text)) == .Err(TypeMismatch { want: .Text })
+    assert (try coerce(.Real(1.5), .Text)) == .Err(TypeMismatch { want: .Text })
 }
 
 test "coerce turns Int into Real" {

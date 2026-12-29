@@ -452,7 +452,8 @@ priv fn load_u16(page: [u8], at: u64) -> u64 { std.bytes.load_u16_le(page, at).t
 
 priv fn store_u16(mut page: [u8], at: u64, x: u64) { std.bytes.store_u16_le_slice(mut page, at, x.to_u16()) }
 
-priv fn corrupt(id: engine.pager.PageId, what: str) -> Error { .Pager(.Corrupt { page: id.n, what: what.clone() }) }
+/// Damage found in the tree at page `id`, or in what an entry of it holds.
+pub fn corrupt(id: engine.pager.PageId, what: str) -> Error { .Pager(.Corrupt { page: id.n, what: what.clone() }) }
 
 /// Lends page `id` until the next call that takes the pager as `mut`.
 priv fn read_node(mut p: engine.pager.Pager, id: engine.pager.PageId) -> Node needs { engine.disk.Disk } fails { Error } {

@@ -195,7 +195,7 @@ priv fn Source.advance(mut s: Source, step: engine.plan.Step, mut p: engine.page
         s.row_id = if s.readers[last].index is .Some(index) {
             read_indexed(step.table, index, mut p, s.key, mut s.data)?
         } else {
-            engine.btree.decode_row_id(s.key) catch { e => fail damaged(step.table.tree, e.what) }
+            engine.btree.decode_row_id(s.key) catch { e => fail engine.btree.corrupt(step.table.tree.root, e.what) }
         }
         s.row.append_move(step.table.decode_row(s.data)?)
     } catch { e => fail .Schema(.Tree(e)) }
@@ -206,10 +206,8 @@ priv fn Source.advance(mut s: Source, step: engine.plan.Step, mut p: engine.page
 priv fn read_indexed(t: engine.catalog.Table, index: engine.btree.Tree, mut p: engine.pager.Pager, entry: [u8], mut out: std.bytes.Bytes) -> i64 needs { engine.disk.Disk } fails { engine.btree.Error } {
     let fields = engine.record.decode(entry) ?? []
     if fields.len() == 2 && fields[1] is .Int(id) && t.tree.get(mut p, engine.btree.encode_row_id(id), mut out)? { return id }
-    fail damaged(index, "index entry has no row")
+    fail engine.btree.corrupt(index.root, "index entry has no row")
 }
-
-priv fn damaged(tree: engine.btree.Tree, what: str) -> engine.btree.Error { .Pager(.Corrupt { page: tree.root.n, what: what.clone() }) }
 
 /// Starts on the rows of a table that may go with `row`. `.None` means that there are none.
 ///
