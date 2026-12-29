@@ -1,0 +1,68 @@
+/// The engine's side of `compare.py`: runs one SQL statement per line of standard input on a database
+/// in memory, and prints one line for each.
+///
+/// A query prints its rows as `1|R2.5|'a'|NULL`, with `/` between them and an `R` before a real. It prints
+/// `overflow` if it fails that way. Every other statement prints `ok`, and every other failure `error`
+/// and the reason.
+namespace sqlite_diff
+
+/// Why a line could not run.
+@derive(Show)
+priv enum Failure {
+    Parse(engine.parser.ParseError)
+    Exec(engine.exec.ExecError)
+    Unsupported
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, engine.pager.PagerError, engine.catalog.SchemaError } {
+    let script = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+    provide { engine.disk.Disk.Memory } {
+        let p = engine.pager.Pager.open("compare.db", engine.pager.Options {})?
+        let c = engine.catalog.Catalog.load(mut p)?
+        p.begin()?
+        for line in script.lines() {
+            let answer = run(mut c, mut p, line) catch {
+                Failure.Exec(.Overflow) => "overflow"
+                e => "error $e"
+            }
+            std.sys.Stdio.write_out("$answer\n")?
+        }
+    }
+}
+
+priv fn run(mut c: engine.catalog.Catalog, mut p: engine.pager.Pager, line: str) -> str needs { engine.disk.Disk } fails { Failure } {
+    let script = engine.parser.parse(line) catch { e => fail .Parse(e) }
+    if script.len() != 1 { fail .Unsupported }
+    match script[0] {
+        .Select(s) => return show_rows(engine.exec.select(c, mut p, s) catch { e => fail .Exec(e) })
+        .Insert { table, rows, .. } => {
+            for row in rows {
+                let values = constants(row) catch { e => fail .Exec(e) }
+                let _ = c.insert_row(mut p, table, move values) catch { e => fail .Exec(.Schema(e)) }
+            }
+        }
+        .CreateTable { name, columns } => c.create_table(mut p, name, columns) catch { e => fail .Exec(.Schema(e)) }
+        .CreateIndex { name, table, column } => c.create_index(mut p, name, table, column) catch { e => fail .Exec(.Schema(e)) }
+        .DropIndex { name } => c.drop_index(mut p, name) catch { e => fail .Exec(.Schema(e)) }
+        _ => fail .Unsupported
+    }
+    "ok"
+}
+
+priv fn constants(row: [engine.ast.Expr]) -> Vec<engine.value.Value> fails { engine.exec.ExecError } {
+    let scope = engine.eval.Scope {}
+    [scope.bind(e)?.eval([])? for e in row]
+}
+
+priv fn show_rows(found: engine.exec.Rows) -> str {
+    std.text.join([std.text.join([show(v) for v in row], "|") for row in found.rows], "/")
+}
+
+priv fn show(v: engine.value.Value) -> str {
+    match v {
+        .Null => "NULL"
+        .Int(i) => "$i"
+        .Real(r) => "R$r"
+        .Text(s) => "'$s'"
+    }
+}
