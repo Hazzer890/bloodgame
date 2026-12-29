@@ -588,3 +588,29 @@ test "errors print" {
         assert (try Database.open("a.db")) is .Err(e) && "$e".contains("a.db")
     }
 }
+
+/// `Tree.get` finds and copies a row without the heap (see `btree_tests.blood`). Everything above it takes 21
+/// allocations for the table and query below:
+///
+/// - 10 to plan: the list of tables, the columns in scope, the table's own copy of them, looking up two names,
+///   the condition as an expression (2) and as a list of terms (2), and the outputs.
+/// - 7 to read: the ends of the key range (3), the list of open tables, the buffers for a key and a row, and
+///   the values of the row.
+/// - 4 for the result: the column names, the values asked for, and the list of rows, which is built twice.
+@budget(max_heap_allocs: 21)
+priv fn look_up_within_budget(mut db: Database, s: engine.ast.Statement) -> Outcome needs { engine.disk.Disk } fails { Error } { db.run_statement(s)? }
+
+test "a lookup by primary key allocates the same however large the table is" {
+    provide { engine.disk.Disk.Memory } {
+        for rows in [1u64, 5000] {
+            let db = Database.open("$rows.db")?
+            let _ = db.run("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT); BEGIN")?
+            for i in 1u64..=rows { let _ = db.run("INSERT INTO t VALUES ($i, 'n$i')")? }
+            // The first of the two lookups brings the pages into memory.
+            let script = engine.parser.parse("COMMIT; SELECT name FROM t WHERE id = $rows; SELECT name FROM t WHERE id = $rows")?
+            let _ = db.run_statement(script[0])?
+            let _ = db.run_statement(script[1])?
+            assert look_up_within_budget(mut db, script[2])? == .Rows(engine.exec.Rows { columns: ["name"], rows: [[.Text("n$rows")]] })
+        }
+    }
+}
