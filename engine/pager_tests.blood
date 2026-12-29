@@ -331,6 +331,28 @@ test "open rejects files that are not databases" {
     }
 }
 
+test "open makes no log beside a file it rejects" {
+    provide { engine.disk.Disk.Memory } {
+        let contents: Vec<Vec<u8>> = [b"SELECT 1", MAGIC.to_vec(), Vec.filled(PAGE_SIZE, 7u8)]
+        for content in contents {
+            overwrite("notes.txt", content)?
+            assert (try { let _ = Pager.open("notes.txt", Options {})? }) is .Err(.NotADatabase(_))
+            assert (try engine.disk.Disk.open("notes.txt-wal", false)) is .Err(.NotFound(_))
+        }
+    }
+}
+
+test "open recovers a first page that a checkpoint left half written" {
+    provide { engine.disk.Disk.Memory } {
+        let p = Pager.open("a.db", Options {})?
+        let ids = commit_pages(mut p, 1, 5)?
+        engine.disk.MemoryControl.crash()
+        overwrite("a.db", Vec.filled(100, 0u8))?
+        let again = Pager.open("a.db", Options {})?
+        assert is_filled(mut again, ids[0], 5)?
+    }
+}
+
 test "open leaves the log of a file it rejects alone" {
     provide { engine.disk.Disk.Memory } {
         overwrite("other.db", Vec.filled(PAGE_SIZE, 7u8))?

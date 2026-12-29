@@ -39,10 +39,10 @@ pub struct Wal {
     priv uncut: bool = true
 }
 
-/// Opens or creates the log at `path` and replays it. Changes nothing in it: a torn tail stays until
-/// `discard_tail` or the first `append`.
-pub fn Wal.open(path: str) -> Wal needs { engine.disk.Disk } fails { engine.disk.Error } {
-    let file = engine.disk.Disk.open(path, true)?
+/// Opens the log at `path` and replays it. `create` makes a missing one. Changes nothing in it: a torn tail
+/// stays until `discard_tail` or the first `append`.
+pub fn Wal.open(path: str, create: bool) -> Wal needs { engine.disk.Disk } fails { engine.disk.Error } {
+    let file = engine.disk.Disk.open(path, create)?
     errdefer engine.disk.Disk.close(file)
     let log = Wal { file, frame: std.bytes.Bytes.with_capacity(FRAME_SIZE), latest: Map.new(), tail: [] }
     while log.replay_frame()? {}

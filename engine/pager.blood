@@ -95,12 +95,12 @@ pub struct Pager {
 }
 
 /// Opens or creates the database at `path`, and recovers it from its log. A file that is not a
-/// database is refused and left as it was, along with any log beside it.
+/// database is refused and left as it was, along with any log beside it. If there is no log, none is made.
 pub fn Pager.open(path: str, options: Options) -> Pager needs { engine.disk.Disk } fails { Error } {
     let clean = cache.Lru.new<u32, std.bytes.Bytes>(options.cache_pages) catch { _ => fail .InvalidOptions }
     let file = engine.disk.Disk.open(path, true) catch { e => fail .Disk(e) }
     errdefer engine.disk.Disk.close(file)
-    let log = engine.wal.Wal.open("$path-wal") catch { e => fail .Disk(e) }
+    let log = open_log(file, path)?
     let header = Header { page_count: 1, free_head: 0 }
     let p = Pager {
         file
@@ -116,6 +116,18 @@ pub fn Pager.open(path: str, options: Options) -> Pager needs { engine.disk.Disk
     errdefer p.log.close()
     p.recover(path)?
     p
+}
+
+/// Opens the log of the database in `file`, or creates it if the file is empty or starts like a database.
+priv fn open_log(file: engine.disk.File, path: str) -> engine.wal.Wal needs { engine.disk.Disk } fails { Error } {
+    let first = std.bytes.Bytes.with_capacity(PAGE_SIZE)
+    let _ = engine.disk.Disk.read_at(file, 0, PAGE_SIZE, mut first) catch { e => fail .Disk(e) }
+    // The first checkpoint may have been cut short in this page, but then there is a log that has it whole.
+    let may_create = first.is_empty() || first.len() == PAGE_SIZE && first.view_of().starts_with(MAGIC)
+    engine.wal.Wal.open("$path-wal", may_create) catch {
+        engine.disk.Error.NotFound { .. } if !may_create => fail .NotADatabase(path.clone())
+        e => fail .Disk(e)
+    }
 }
 
 /// Checks the header, then drops the log's torn tail. Starts a new database if nothing is there.

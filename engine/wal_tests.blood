@@ -13,13 +13,13 @@ priv fn read(log: Wal, page: u32) -> Vec<u8> needs { engine.disk.Disk } fails { 
 
 test "synced frames replay after crash, the newest of each page" {
     provide { engine.disk.Disk.Memory } {
-        let log = Wal.open("a-wal")?
+        let log = Wal.open("a-wal", true)?
         log.append(2, image(1), false)?
         log.append(3, image(2), false)?
         log.append(2, image(3), true)?
         log.sync()?
         engine.disk.MemoryControl.crash()
-        let again = Wal.open("a-wal")?
+        let again = Wal.open("a-wal", true)?
         assert again.len() == 3
         assert read(again, 2)? == image(3)
         assert read(again, 3)? == image(2)
@@ -29,14 +29,14 @@ test "synced frames replay after crash, the newest of each page" {
 
 test "frames without a commit are never visible" {
     provide { engine.disk.Disk.Memory } {
-        let log = Wal.open("a-wal")?
+        let log = Wal.open("a-wal", true)?
         log.append(2, image(1), true)?
         log.sync()?
         log.append(2, image(2), false)?
         assert read(log, 2)? == image(1)
         engine.disk.Disk.sync(log.file)?
         engine.disk.MemoryControl.crash()
-        let again = Wal.open("a-wal")?
+        let again = Wal.open("a-wal", true)?
         assert again.len() == 1
         assert read(again, 2)? == image(1)
     }
@@ -44,7 +44,7 @@ test "frames without a commit are never visible" {
 
 test "discard_tail drops frames since the last commit" {
     provide { engine.disk.Disk.Memory } {
-        let log = Wal.open("a-wal")?
+        let log = Wal.open("a-wal", true)?
         log.append(2, image(1), true)?
         log.sync()?
         log.append(2, image(2), true)?
@@ -52,7 +52,7 @@ test "discard_tail drops frames since the last commit" {
         log.append(3, image(3), true)?
         log.sync()?
         engine.disk.MemoryControl.crash()
-        let again = Wal.open("a-wal")?
+        let again = Wal.open("a-wal", true)?
         assert again.len() == 2
         assert read(again, 2)? == image(1)
         assert read(again, 3)? == image(3)
@@ -61,7 +61,7 @@ test "discard_tail drops frames since the last commit" {
 
 test "frames from before a reset never replay" {
     provide { engine.disk.Disk.Memory } {
-        let log = Wal.open("a-wal")?
+        let log = Wal.open("a-wal", true)?
         log.append(2, image(1), true)?
         log.append(3, image(1), true)?
         log.sync()?
@@ -70,7 +70,7 @@ test "frames from before a reset never replay" {
         log.append(4, image(2), true)?
         log.sync()?
         engine.disk.MemoryControl.crash()
-        let again = Wal.open("a-wal")?
+        let again = Wal.open("a-wal", true)?
         assert again.len() == 1
         assert read(again, 2)?.is_empty()
         assert read(again, 4)? == image(2)
@@ -79,7 +79,7 @@ test "frames from before a reset never replay" {
 
 test "a reset is durable before the next frame is written" {
     provide { engine.disk.Disk.Memory } {
-        let log = Wal.open("a-wal")?
+        let log = Wal.open("a-wal", true)?
         log.append(2, image(1), true)?
         log.sync()?
         engine.disk.MemoryControl.fail_after(1)
@@ -89,13 +89,13 @@ test "a reset is durable before the next frame is written" {
         engine.disk.MemoryControl.fail_after(2)
         assert (try log.append(3, image(2), true)) is .Err(.Io { .. })
         engine.disk.MemoryControl.crash()
-        assert Wal.open("a-wal")?.is_empty()
+        assert Wal.open("a-wal", true)?.is_empty()
     }
 }
 
 test "append finishes a failed cut first" {
     provide { engine.disk.Disk.Memory } {
-        let log = Wal.open("a-wal")?
+        let log = Wal.open("a-wal", true)?
         log.append(2, image(1), true)?
         log.sync()?
         log.append(2, image(2), true)?
@@ -106,13 +106,13 @@ test "append finishes a failed cut first" {
         engine.disk.MemoryControl.fail_after(2)
         assert (try log.append(3, image(3), true)) is .Err(.Io { .. })
         engine.disk.MemoryControl.crash()
-        assert Wal.open("a-wal")?.len() == 1
+        assert Wal.open("a-wal", true)?.len() == 1
     }
 }
 
 test "sync with no frames waiting leaves a failed cut to finish" {
     provide { engine.disk.Disk.Memory } {
-        let log = Wal.open("a-wal")?
+        let log = Wal.open("a-wal", true)?
         log.append(2, image(1), true)?
         log.sync()?
         log.append(2, image(2), true)?
