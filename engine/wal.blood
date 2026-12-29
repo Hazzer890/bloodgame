@@ -16,10 +16,13 @@
 /// a frame counts only after the exact frames it was written behind.
 namespace engine.wal
 
+/// The size of one page in bytes.
+pub const PAGE_SIZE: u64 = 4096
+
 /// The size of one frame in bytes.
-pub const FRAME_SIZE: u64 = 4108
+pub const FRAME_SIZE: u64 = CHECKSUM_AT + 4
 priv const PAGE_AT: u64 = 8
-priv const CHECKSUM_AT: u64 = 4104
+priv const CHECKSUM_AT: u64 = PAGE_AT + PAGE_SIZE
 
 /// An open log.
 pub struct Wal {
@@ -67,7 +70,7 @@ pub fn Wal.contains(log: Wal, page: u32) -> bool { log.latest.contains(page) }
 /// Appends the newest committed image of `page` to `into`, or returns `false` if there is none.
 pub fn Wal.read(log: Wal, page: u32, mut into: std.bytes.Bytes) -> bool needs { engine.disk.Disk } fails { engine.disk.Error } {
     let .Some(at) = log.latest.get_cloned(page) else { return false }
-    let _ = engine.disk.Disk.read_at(log.file, at * FRAME_SIZE + PAGE_AT, engine.pager.PAGE_SIZE, mut into)?
+    let _ = engine.disk.Disk.read_at(log.file, at * FRAME_SIZE + PAGE_AT, PAGE_SIZE, mut into)?
     true
 }
 

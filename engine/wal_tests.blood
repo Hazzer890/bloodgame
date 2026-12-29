@@ -1,7 +1,7 @@
 namespace engine.wal
 
 /// A page image of `byte` repeated.
-priv fn image(byte: u8) -> Vec<u8> { Vec.filled(engine.pager.PAGE_SIZE, byte) }
+priv fn image(byte: u8) -> Vec<u8> { Vec.filled(PAGE_SIZE, byte) }
 
 /// The committed image of `page`, or nothing if the log has none.
 priv fn read(log: Wal, page: u32) -> Vec<u8> needs { engine.disk.Disk } fails { engine.disk.Error } {

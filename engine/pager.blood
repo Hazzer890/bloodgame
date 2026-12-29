@@ -31,8 +31,8 @@
 /// Creating a database is a commit too, so a new file stays empty until its first checkpoint.
 namespace engine.pager
 
-/// The size of every page in bytes.
-pub const PAGE_SIZE: u64 = 4096
+/// The size of every page in bytes, which is what one frame of the log holds.
+pub const PAGE_SIZE: u64 = engine.wal.PAGE_SIZE
 
 /// Bump the number when any layout above changes.
 priv const MAGIC: [u8; 16] = b"bloodgame db 001"
