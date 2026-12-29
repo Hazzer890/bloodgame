@@ -2,10 +2,11 @@
 namespace bloodgame.render
 
 /// Rows as aligned columns under a header, with the number of rows at the end. Line breaks and other
-/// control characters show as escapes such as `\n`, so they cannot break the alignment.
+/// control characters show as escapes such as `\n`, so they cannot break the alignment, and a backslash as
+/// two.
 pub fn table(found: engine.exec.Rows) -> str {
-    let header = [std.text.escape_term_hazards(name) for name in found.columns]
-    let rows = [[std.text.escape_term_hazards(cell(v)) for v in row] for row in found.rows]
+    let header = [escaped(name) for name in found.columns]
+    let rows = [[escaped(cell(v)) for v in row] for row in found.rows]
     let widths = [std.text.str_width(name) for name in header]
     for row in rows {
         for i in 0..row.len() { widths[i] = std.num.max(widths[i], std.text.str_width(row[i])) }
@@ -14,9 +15,14 @@ pub fn table(found: engine.exec.Rows) -> str {
     push_line(mut out, header, widths)
     push_line(mut out, ["-".repeat(width) for width in widths], widths)
     for row in rows { push_line(mut out, row, widths) }
-    out.push("(${rows.len()} rows)\n")
+    out.push("(${row_count(rows.len())})\n")
     out
 }
+
+/// A number of rows in words, such as `1 row`.
+pub fn row_count(n: u64) -> str { if n == 1 { "1 row" } else { "$n rows" } }
+
+priv fn escaped(text: str) -> str { std.text.escape_term_hazards(text.replace("\\", "\\\\")) }
 
 /// The last cell gets no padding, which would only be white space at the end of the line.
 priv fn push_line(mut out: str, cells: [str], widths: [u64]) {

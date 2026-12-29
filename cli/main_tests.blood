@@ -2,12 +2,12 @@ namespace bloodgame
 
 priv const ITEMS: str = "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL); INSERT INTO items (name) VALUES ('tea'), ('jam');"
 
-/// Runs the prompt on `input` and gives what it prints to standard output.
-priv fn typed(input: str) -> str needs { engine.disk.Disk, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+/// Runs the prompt on `input`, checks its exit code and gives what it prints to standard output.
+priv fn typed(input: str, code: u8 = 0) -> str needs { engine.disk.Disk, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.Malformed } {
     std.sys.Stdio.Capture.clear_stdout()
     std.sys.Stdio.Capture.clear_stderr()
     std.sys.Stdio.Capture.feed_text(input)
-    assert run("a.db", .None, false) == 0
+    assert run("a.db", .None, false) == code
     std.sys.Stdio.Capture.stdout_text()?
 }
 
@@ -45,7 +45,7 @@ test "script stops at the first error and exits 1" {
         assert run("a.db", .Some("$ITEMS SELECT * FROM orders; DELETE FROM items"), false) == 1
         assert std.sys.Stdio.Capture.stdout_text()? == "ok\n2 rows changed\n"
         assert std.sys.Stdio.Capture.stderr_text()? == "error: no such table: orders\n"
-        assert typed("SELECT COUNT(*) AS n FROM items;")? == "n\n-\n2\n(1 rows)\n"
+        assert typed("SELECT COUNT(*) AS n FROM items;")? == "n\n-\n2\n(1 row)\n"
     }
 }
 
@@ -79,10 +79,14 @@ test "opening a file that is no database prints a clear error" {
 
 test "a transaction left open is rolled back, and says so" {
     provide { engine.disk.Disk.Memory, std.sys.Stdio.Capture } {
-        assert run("a.db", .Some("$ITEMS BEGIN; DELETE FROM items"), false) == 0
+        assert run("a.db", .Some("$ITEMS BEGIN; DELETE FROM items"), false) == 1
         assert std.sys.Stdio.Capture.stderr_text()? == "the open transaction was rolled back\n"
-        assert typed("BEGIN;\nDELETE FROM items;\n.quit\n")? == "ok\n2 rows changed\n"
+        assert typed("BEGIN;\nDELETE FROM items;\n.quit\n", 1)? == "ok\n2 rows changed\n"
         assert std.sys.Stdio.Capture.stderr_text()? == "the open transaction was rolled back\n"
+        std.sys.Stdio.Capture.set_tty(true)
+        assert typed("BEGIN;\nDELETE FROM items;\n.quit\n")? == "bloodgame> ok\nbloodgame> 2 rows changed\nbloodgame> "
+        assert std.sys.Stdio.Capture.stderr_text()? == "the open transaction was rolled back\n"
+        std.sys.Stdio.Capture.set_tty(false)
         assert typed("SELECT name FROM items;")? == "name\n----\ntea\njam\n(2 rows)\n"
         assert std.sys.Stdio.Capture.stderr_text()? == ""
     }
@@ -95,11 +99,11 @@ test "prompt joins lines until the semicolon" {
             bloodgame>       ...> n
             -
             1
-            (1 rows)
+            (1 row)
             bloodgame> bloodgame> bloodgame> n
             -
             2
-            (1 rows)
+            (1 row)
             bloodgame> 
 
             """
@@ -108,20 +112,20 @@ test "prompt joins lines until the semicolon" {
 
 test "without a terminal there is no prompt" {
     provide { engine.disk.Disk.Memory, std.sys.Stdio.Capture } {
-        assert typed("SELECT 1 AS n;\n")? == "n\n-\n1\n(1 rows)\n"
+        assert typed("SELECT 1 AS n;\n")? == "n\n-\n1\n(1 row)\n"
     }
 }
 
 test "a semicolon in a string or a comment does not end a statement" {
     provide { engine.disk.Disk.Memory, std.sys.Stdio.Capture } {
-        assert typed("SELECT 'a;b' AS s -- ;\n, 'c;\nd' AS t;\n")? == "s    t\n---  -----\na;b  c;\\nd\n(1 rows)\n"
+        assert typed("SELECT 'a;b' AS s -- ;\n, 'c;\nd' AS t;\n")? == "s    t\n---  -----\na;b  c;\\nd\n(1 row)\n"
         assert std.sys.Stdio.Capture.stderr_text()? == ""
     }
 }
 
 test "the prompt goes on after an error" {
     provide { engine.disk.Disk.Memory, std.sys.Stdio.Capture } {
-        assert typed("SELEC 1;\nSELECT * FROM orders;\n.nope\nSELECT 1 AS n;\n")? == "n\n-\n1\n(1 rows)\n"
+        assert typed("SELEC 1;\nSELECT * FROM orders;\n.nope\nSELECT 1 AS n;\n", 1)? == "n\n-\n1\n(1 row)\n"
         assert std.sys.Stdio.Capture.stderr_text()? == """
             error: line 1, column 1: expected a statement, found SELEC
             error: no such table: orders
@@ -131,12 +135,52 @@ test "the prompt goes on after an error" {
     }
 }
 
+test "piped input that had any error exits 1, a terminal 0" {
+    provide { engine.disk.Disk.Memory, std.sys.Stdio.Capture } {
+        for input in ["SELECT * FROM orders;\nSELECT 1;\n", ".nope\n.quit\n", "SELECT 1"] {
+            std.sys.Stdio.Capture.set_tty(false)
+            let _ = typed(input, 1)?
+            std.sys.Stdio.Capture.set_tty(true)
+            let _ = typed(input, 0)?
+        }
+    }
+}
+
+test "piped input counts lines from its start, a terminal from the statement" {
+    provide { engine.disk.Disk.Memory, std.sys.Stdio.Capture } {
+        let input = "SELECT 1;\n\n-- a note\nSELECT 2;\nSELECT *\nFORM items;\n"
+        let _ = typed(input, 1)?
+        assert std.sys.Stdio.Capture.stderr_text()? == "error: line 6, column 1: expected FROM, found FORM\n"
+        std.sys.Stdio.Capture.set_tty(true)
+        let _ = typed(input)?
+        assert std.sys.Stdio.Capture.stderr_text()? == "error: line 2, column 1: expected FROM, found FORM\n"
+    }
+}
+
+test "strings and quoted names span lines" {
+    provide { engine.disk.Disk.Memory, std.sys.Stdio.Capture } {
+        assert typed("SELECT 'a;\n''\n;\n' AS \"x;\n\"\"y\" -- it's\n;\n")? == "x;\\n\"y\n----------\na;\\n'\\n;\\n\n(1 row)\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+// Reading the statement again from its start on every line takes far longer.
+@timeout(ms: 3000)
+test "a statement over thousands of lines is read once" {
+    provide { engine.disk.Disk.Memory, std.sys.Stdio.Capture } {
+        let input = "CREATE TABLE t (a INTEGER, b TEXT);\nINSERT INTO t VALUES\n"
+        for i in 1..8000 { input.push("($i, 'row $i'),\n") }
+        input.push("(8000, 'last');\n")
+        assert typed(input)? == "ok\n8000 rows changed\n"
+    }
+}
+
 test "a statement cut off by the end of input does not run" {
     provide { engine.disk.Disk.Memory, std.sys.Stdio.Capture } {
         assert run("a.db", .Some(ITEMS), true) == 0
-        assert typed("DELETE FROM items\n")? == ""
+        assert typed("DELETE FROM items\n", 1)? == ""
         assert std.sys.Stdio.Capture.stderr_text()? == "error: the last statement was not run, since it does not end with ;\n"
-        assert typed("SELECT COUNT(*) AS n FROM items;")? == "n\n-\n2\n(1 rows)\n"
+        assert typed("SELECT COUNT(*) AS n FROM items;")? == "n\n-\n2\n(1 row)\n"
     }
 }
 
@@ -160,6 +204,31 @@ test ".tables lists tables with their indexes" {
     provide { engine.disk.Disk.Memory, std.sys.Stdio.Capture } {
         assert run("a.db", .Some("$ITEMS CREATE INDEX items_name ON items (name); CREATE TABLE notes (body TEXT)"), true) == 0
         assert typed(".tables\n")? == "items\n  index items_name\nnotes\n"
+    }
+}
+
+test "a dot-command may end with a semicolon or follow a byte order mark" {
+    provide { engine.disk.Disk.Memory, std.sys.Stdio.Capture } {
+        assert run("a.db", .Some(ITEMS), true) == 0
+        assert typed("\u{FEFF}.tables\n.tables;\n.quit;\n.nope\n")? == "items\nitems\n"
+    }
+}
+
+test "one-shot runs a dot-command" {
+    provide { engine.disk.Disk.Memory, std.sys.Stdio.Capture } {
+        assert run("a.db", .Some(ITEMS), true) == 0
+        assert run("a.db", .Some(".tables"), false) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "items\n"
+        assert run("a.db", .Some(".nope"), false) == 1
+        assert run("a.db", .Some(".tables\nSELECT 1;"), false) == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "error: unknown command: .nope (try .help)\nerror: line 1, column 1: expected a statement, found .\n"
+    }
+}
+
+test "one changed row is singular" {
+    provide { engine.disk.Disk.Memory, std.sys.Stdio.Capture } {
+        assert run("a.db", .Some("$ITEMS DELETE FROM items WHERE id = 1; DELETE FROM items WHERE id = 1"), false) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "ok\n2 rows changed\n1 row changed\n0 rows changed\n"
     }
 }
 

@@ -15,7 +15,7 @@ test "table aligns columns" {
 }
 
 test "table shows NULL and row count" {
-    assert table(found(["qty"], [[.Null]])) == "qty\n----\nNULL\n(1 rows)\n"
+    assert table(found(["qty"], [[.Null]])) == "qty\n----\nNULL\n(1 row)\n"
     assert table(found(["qty"], [])) == "qty\n---\n(0 rows)\n"
 }
 
@@ -29,9 +29,13 @@ test "table escapes line breaks, tabs and control characters" {
         a\\nb             n
         ---------------  -
         x\\ty\\r\\n\\x1b[2J  1
-        (1 rows)
+        (1 row)
 
         """
+}
+
+test "table tells a line break from a written escape" {
+    assert table(found(["s"], [[.Text("a\nb")], [.Text(r"a\nb")]])) == "s\n-----\na\\nb\na\\\\nb\n(2 rows)\n"
 }
 
 test "a real always reads back as a real" {

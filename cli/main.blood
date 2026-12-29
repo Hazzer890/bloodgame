@@ -12,6 +12,19 @@ priv const CONTINUED: str = "      ...> "
 
 /// Runs SQL on a database file, from the command line, a script or a prompt.
 @derive(cli.Command)
+@cli.Command(after_help: """
+    Without SQL or --file, statements come from standard input, and a terminal gets a prompt.
+    Piped input goes on after an error. SQL and --file stop at the first one, and are parsed in
+    full first, so a syntax error anywhere means that nothing ran. Each rolls back a transaction
+    that is still open at the end.
+
+    Put -- before SQL that starts with a dash. In CSV, NULL and empty text are both an empty field.
+
+    Exit codes:
+      0  success, or the end of a session at a terminal
+      1  an error in the SQL or the storage, or a transaction left open
+      2  arguments that make no sense
+    """)
 pub struct Args {
     @cli.Command(positional: true, help: "The database file, created if there is none")
     pub db: str
@@ -23,11 +36,10 @@ pub struct Args {
     pub csv: bool
 }
 
-/// Exits with 0, with 1 after an error, or with 2 if the arguments make no sense. Errors at the prompt do
-/// not count, unless one ends it.
+/// Exits with the code of [[run]], or with 2 if the arguments make no sense.
 pub fn main() -> u8 {
     provide { std.sys.Host, engine.disk.Disk.Live } {
-        cli.run_as<Args>("bloodgame", VERSION) { args =>
+        cli.run_as<Args>("bloodgame", "bloodgame $VERSION") { args =>
             try { run(args.db, script(args)?, args.csv) } catch {
                 std.sys.IoError { path, kind } => report("cannot read $path: ${kind.message()}")
                 std.Malformed { .. } => report("the script is not UTF-8 text")
@@ -44,19 +56,21 @@ priv fn script(args: Args) -> Option<str> needs { std.sys.Fs } fails { std.sys.I
     }
 }
 
-/// Opens the database at `path`, runs `sql` or else the prompt, and returns the exit code. A transaction
-/// that is still open at the end is rolled back.
+/// Opens the database at `path`, runs `sql` or else standard input, and returns the exit code: 1 after any
+/// error or if a transaction is still open at the end, which is then rolled back. At a terminal only an
+/// error that ends the session counts.
 pub fn run(path: str, sql: Option<str>, csv: bool) -> u8 needs { engine.disk.Disk, std.sys.Stdio } {
+    let is_terminal = sql.is_none() && std.sys.Stdio.is_tty(0)
     try {
         let db = engine.database.Database.open(path)?
         let code = match sql {
             .Some(text) => run_script(mut db, text, csv)?
-            .None => run_prompt(mut db, csv)?
+            .None => run_input(mut db, csv, is_terminal)?
         }
         let was_open = db.in_transaction()
         db.close()?
         if was_open { std.sys.Stdio.eprintln("the open transaction was rolled back") }
-        code
+        if was_open && !is_terminal { 1 } else { code }
     } catch {
         std.sys.IoError { path: stream, kind } => report("cannot access $stream: ${kind.message()}")
         std.Malformed { .. } => report("the input is not UTF-8 text")
@@ -71,10 +85,11 @@ priv fn report(message: str) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-/// Runs `sql` up to the first error.
+/// Runs `sql` up to the first error, or the one dot-command that it is.
 priv fn run_script(mut db: engine.database.Database, sql: str, csv: bool) -> u8 needs { engine.disk.Disk, std.sys.Stdio } fails { std.sys.IoError } {
     try {
-        execute(mut db, sql, csv)?
+        if dot_command(sql) is .Some(command) { return run_command(mut db, command)? }
+        execute(mut db, sql, 0, csv)?
         0
     } catch {
         std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
@@ -84,43 +99,72 @@ priv fn run_script(mut db: engine.database.Database, sql: str, csv: bool) -> u8 
 
 /// Reads and runs statements and dot-commands until the input ends. An error does not end it, unless the
 /// database is of no more use.
-priv fn run_prompt(mut db: engine.database.Database, csv: bool) -> u8 needs { engine.disk.Disk, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.io.TooLong } {
+priv fn run_input(mut db: engine.database.Database, csv: bool, is_terminal: bool) -> u8 needs { engine.disk.Disk, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.io.TooLong } {
     let input = std.io.StdinLineReader.new(std.io.Options.default())
-    let is_terminal = std.sys.Stdio.is_tty(0)
-    let sql = ""
+    let pending = Pending {}
+    let code: u8 = 0
     loop {
-        if is_terminal { std.sys.Stdio.write_out(if sql.is_empty() { PROMPT } else { CONTINUED })? }
-        let .Some(line) = input.next_line()? else { break }
-        let command = line.trim()
-        if sql.is_empty() && command == ".quit" { return 0 }
+        if pending.state != .Open {
+            // At a terminal, errors count lines from the start of the statement.
+            pending = Pending { lines_before: if is_terminal { 0 } else { input.line() - 1 } }
+        }
+        if is_terminal { std.sys.Stdio.write_out(if pending.state is .Open { CONTINUED } else { PROMPT })? }
+        let .Some(line) = input.next_line()? else {
+            if is_terminal { std.sys.Stdio.write_out("\n")? }
+            break
+        }
         try {
-            if sql.is_empty() && command.starts_with(".") {
-                run_command(mut db, command)?
+            if !(pending.state is .Open) && dot_command(line) is .Some(command) {
+                if command == ".quit" { break }
+                code |= run_command(mut db, command)?
                 continue
             }
-            sql.push("$line\n")
-            let last = last_token(sql)
-            if last == ";" { execute(mut db, std.mem.take(mut sql), csv)? } else if last.is_empty() { sql = "" }
+            pending.push_line(line)
+            if pending.state is .Complete { execute(mut db, pending.sql, pending.lines_before, csv)? }
         } catch {
             std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
             e => {
-                let code = report(bloodgame.message.text(e))
+                code = report(bloodgame.message.text(e))
                 if is_fatal(e) { return code }
             }
         }
     }
-    if is_terminal { std.sys.Stdio.write_out("\n")? }
-    if !sql.is_empty() { let _ = report("the last statement was not run, since it does not end with ;") }
-    0
+    if pending.state is .Open { code = report("the last statement was not run, since it does not end with ;") }
+    if is_terminal { 0 } else { code }
 }
 
-/// The last token of `sql` as written, or nothing if there is none. A `;` in a string or a comment is not a
-/// token of its own.
-priv fn last_token(sql: str) -> view str {
-    loop (last = engine.lexer.next_token(sql, 0)) {
-        let next = engine.lexer.next_token(sql, last.to)
-        if next.kind is .End { break sql[last.from..last.to] }
-        continue(next)
+/// The dot-command that `text` is, if it is one, without the `;` that may end it.
+priv fn dot_command(text: str) -> Option<str> {
+    let command = text.replace("\u{FEFF}", "").trim()
+    if !command.starts_with(".") || command.contains("\n") { return .None }
+    .Some(command.strip_suffix(";") ?? command)
+}
+
+@derive(Copy, Eq)
+priv enum State { Blank, Open, Complete }
+
+/// Lines of SQL that wait for the `;` that ends their last statement.
+priv struct Pending {
+    sql: str = ""
+    /// How many lines of the input came before `sql`.
+    lines_before: u64 = 0
+    state: State = .Blank
+    /// Where the next token starts, so that no line is read twice.
+    scanned: u64 = 0
+}
+
+/// Adds a line. A `;` in a string or a comment is not a token of its own, so it completes nothing.
+priv fn Pending.push_line(mut p: Pending, line: str) {
+    p.sql.push(line)
+    p.sql.push("\n")
+    loop {
+        let token = engine.lexer.next_token(p.sql, p.scanned)
+        p.scanned = token.from
+        if token.kind is .End { return }
+        p.state = if p.sql[token.from..token.to] == ";" { .Complete } else { .Open }
+        // Its closing quote may be on a later line.
+        if token.kind is .Unterminated { return }
+        p.scanned = token.to
     }
 }
 
@@ -134,9 +178,12 @@ priv fn is_fatal(e: engine.database.Error) -> bool {
     }
 }
 
-/// Runs every statement of `sql`, and prints what each gives as soon as it is done.
-priv fn execute(mut db: engine.database.Database, sql: str, csv: bool) needs { engine.disk.Disk, std.sys.Stdio } fails { engine.database.Error, std.sys.IoError } {
-    let statements = engine.parser.parse(sql) catch { e => fail engine.database.Error.Parse(e) }
+/// Runs every statement of `sql`, and prints what each gives as soon as it is done. `lines_before` moves the
+/// line of a syntax error.
+priv fn execute(mut db: engine.database.Database, sql: str, lines_before: u64, csv: bool) needs { engine.disk.Disk, std.sys.Stdio } fails { engine.database.Error, std.sys.IoError } {
+    let statements = engine.parser.parse(sql) catch { e =>
+        fail engine.database.Error.Parse(engine.parser.ParseError { line: e.line + lines_before, ..e })
+    }
     for s in statements {
         match db.run_statement(s)? {
             .Rows(found) => if csv {
@@ -144,13 +191,14 @@ priv fn execute(mut db: engine.database.Database, sql: str, csv: bool) needs { e
             } else {
                 std.sys.Stdio.write_out(bloodgame.render.table(found))?
             }
-            .Changed(rows) => if !csv { std.sys.Stdio.write_out("$rows rows changed\n")? }
+            .Changed(rows) => if !csv { std.sys.Stdio.write_out("${bloodgame.render.row_count(rows)} changed\n")? }
             .Done => if !csv { std.sys.Stdio.write_out("ok\n")? }
         }
     }
 }
 
-priv fn run_command(mut db: engine.database.Database, command: str) needs { engine.disk.Disk, std.sys.Stdio } fails { engine.database.Error, std.sys.IoError } {
+/// Runs a dot-command and returns the exit code for it.
+priv fn run_command(mut db: engine.database.Database, command: str) -> u8 needs { engine.disk.Disk, std.sys.Stdio } fails { engine.database.Error, std.sys.IoError } {
     match command {
         ".help" => std.sys.Stdio.write_out(help())?
         ".tables" => {
@@ -159,10 +207,11 @@ priv fn run_command(mut db: engine.database.Database, command: str) needs { engi
                 for index in t.indexes { std.sys.Stdio.write_out("  index ${index.name}\n")? }
             }
         }
-        _ => {
-            let _ = report("unknown command: $command (try .help)")
-        }
+        // Only the prompt has anything to leave.
+        ".quit" => {}
+        _ => return report("unknown command: $command (try .help)")
     }
+    0
 }
 
 priv fn help() -> str {
@@ -184,6 +233,8 @@ priv fn help() -> str {
       .tables   list the tables and their indexes
       .help     show this
       .quit     leave, and roll back an open transaction
+
+    Ctrl-D leaves too, even in the middle of a statement.
 
     """
 }
