@@ -439,6 +439,21 @@ test "a limit without a sort reads only the rows it needs" {
     }
 }
 
+test "rows skipped by an offset are not evaluated" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = open_shop()?
+        c.create_table(mut p, "a", [engine.catalog.Column { name: "v", kind: .Integer }])?
+        insert(c, mut p, "a", "(1), (9223372036854775807), (NULL), (5)")?
+        assert_rows(c, mut p, [
+            ("v + 1 FROM a LIMIT 1 OFFSET 2", "NULL")
+            ("v + 1 FROM a LIMIT -1 OFFSET 2", "NULL / 6")
+            ("v + 1 FROM a GROUP BY v LIMIT 2 OFFSET 2", "NULL / 6")
+            ("v + 1 FROM a LIMIT 0 OFFSET 1", "")
+        ])?
+        assert (try run(c, mut p, "v + 1 FROM a LIMIT 1 OFFSET 1")) is .Err(ExecError.Overflow)
+    }
+}
+
 test "arithmetic edges" {
     provide { engine.disk.Disk.Memory } {
         let (p, c) = open_shop()?

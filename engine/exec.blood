@@ -69,23 +69,29 @@ priv struct Found {
 /// order the plan finds them, and groups in the order of their first rows.
 pub fn select(c: engine.catalog.Catalog, mut p: engine.pager.Pager, s: engine.ast.Select) -> Rows needs { engine.disk.Disk } fails { ExecError } {
     let plan = engine.plan.build(c, s)?
-    let end = if plan.limit is .Some(n) { plan.offset.saturating_add(n) } else { std.u64.MAX }
-    // Rows that a sort may still move into the limit all have to be found.
-    let wanted = if plan.order.is_empty() { end } else { std.u64.MAX }
+    let sorts = !plan.order.is_empty()
+    // Without a sort, a row outside the offset and limit never has to be evaluated. With one, any row may
+    // still move into them.
+    let to_skip = if sorts { 0 } else { plan.offset }
+    let wanted = if sorts { std.u64.MAX } else { plan.limit ?? std.u64.MAX }
     let found: Vec<Found> = []
     if plan.grouping is .Some(grouping) {
         for row in read_groups(plan, grouping, mut p)? {
             if found.len() == wanted { break }
-            found.push(evaluate(plan, row)?)
+            if to_skip > 0 { to_skip -= 1 } else { found.push(evaluate(plan, row)?) }
         }
     } else {
         let source = Source {}
-        while found.len() < wanted && source.next(plan, mut p)? { found.push(evaluate(plan, source.row)?) }
+        while found.len() < wanted && source.next(plan, mut p)? {
+            if to_skip > 0 { to_skip -= 1 } else { found.push(evaluate(plan, source.row)?) }
+        }
     }
-    found.sort_by { a, b => compare_keys(plan.order, a.sort_key, b.sort_key) }
-    found.truncate(end)
+    if sorts {
+        found.sort_by { a, b => compare_keys(plan.order, a.sort_key, b.sort_key) }
+        found.truncate(plan.offset.saturating_add(plan.limit ?? std.u64.MAX))
+        to_skip = plan.offset
+    }
     let rows = []
-    let to_skip = plan.offset
     for row in move found {
         if to_skip > 0 { to_skip -= 1 } else { rows.push(row.values) }
     }
