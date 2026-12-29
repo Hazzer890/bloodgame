@@ -1,9 +1,189 @@
+/// The command-line client: a prompt and a script runner for one database file.
+///
+/// The engine reaches files only through `engine.disk.Disk`, and everything below [[main]] asks for its
+/// input and output with `needs`. [[main]] is the one place that plugs in the real disk and terminal.
 namespace bloodgame
 
 /// The release this client reports.
 pub const VERSION: str = "0.1.0"
 
-/// Prints the version.
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("bloodgame $VERSION\n")?
+priv const PROMPT: str = "bloodgame> "
+priv const CONTINUED: str = "      ...> "
+
+/// Runs SQL on a database file, from the command line, a script or a prompt.
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(positional: true, help: "The database file, created if there is none")
+    pub db: str
+    @cli.Command(positional: true, conflicts: "file", help: "SQL to run instead of opening the prompt")
+    pub sql: Option<str>
+    @cli.Command(short: "f", help: "Run the SQL in a file instead of opening the prompt")
+    pub file: Option<str>
+    @cli.Command(help: "Print rows as CSV, and nothing else")
+    pub csv: bool
+}
+
+/// Exits with 0, with 1 after an error, or with 2 if the arguments make no sense. Errors at the prompt do
+/// not count, unless one ends it.
+pub fn main() -> u8 {
+    provide { std.sys.Host, engine.disk.Disk.Live } {
+        cli.run_as<Args>("bloodgame", VERSION) { args =>
+            try { run(args.db, script(args)?, args.csv) } catch {
+                std.sys.IoError { path, kind } => report("cannot read $path: ${kind.message()}")
+                std.Malformed { .. } => report("the script is not UTF-8 text")
+            }
+        }
+    }
+}
+
+/// The SQL that `args` give or point to, or `.None` for the prompt.
+priv fn script(args: Args) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    match args.file {
+        .Some(path) => .Some(std.sys.Fs.read_text(path)?)
+        .None => args.sql.clone()
+    }
+}
+
+/// Opens the database at `path`, runs `sql` or else the prompt, and returns the exit code. A transaction
+/// that is still open at the end is rolled back.
+pub fn run(path: str, sql: Option<str>, csv: bool) -> u8 needs { engine.disk.Disk, std.sys.Stdio } {
+    try {
+        let db = engine.database.Database.open(path)?
+        let code = match sql {
+            .Some(text) => run_script(mut db, text, csv)?
+            .None => run_prompt(mut db, csv)?
+        }
+        let was_open = db.in_transaction()
+        db.close()?
+        if was_open { std.sys.Stdio.eprintln("the open transaction was rolled back") }
+        code
+    } catch {
+        std.sys.IoError { path: stream, kind } => report("cannot access $stream: ${kind.message()}")
+        std.Malformed { .. } => report("the input is not UTF-8 text")
+        std.io.TooLong { max } => report("an input line is longer than $max bytes")
+        e => report(bloodgame.message.text(e))
+    }
+}
+
+/// Prints an error and returns the exit code for it.
+priv fn report(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: $message")
+    1
+}
+
+/// Runs `sql` up to the first error.
+priv fn run_script(mut db: engine.database.Database, sql: str, csv: bool) -> u8 needs { engine.disk.Disk, std.sys.Stdio } fails { std.sys.IoError } {
+    try {
+        execute(mut db, sql, csv)?
+        0
+    } catch {
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+        e => report(bloodgame.message.text(e))
+    }
+}
+
+/// Reads and runs statements and dot-commands until the input ends. An error does not end it, unless the
+/// database is of no more use.
+priv fn run_prompt(mut db: engine.database.Database, csv: bool) -> u8 needs { engine.disk.Disk, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.io.TooLong } {
+    let input = std.io.StdinLineReader.new(std.io.Options.default())
+    let is_terminal = std.sys.Stdio.is_tty(0)
+    let sql = ""
+    loop {
+        if is_terminal { std.sys.Stdio.write_out(if sql.is_empty() { PROMPT } else { CONTINUED })? }
+        let .Some(line) = input.next_line()? else { break }
+        let command = line.trim()
+        if sql.is_empty() && command == ".quit" { return 0 }
+        try {
+            if sql.is_empty() && command.starts_with(".") {
+                run_command(mut db, command)?
+                continue
+            }
+            sql.push("$line\n")
+            let last = last_token(sql)
+            if last == ";" { execute(mut db, std.mem.take(mut sql), csv)? } else if last.is_empty() { sql = "" }
+        } catch {
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+            e => {
+                let code = report(bloodgame.message.text(e))
+                if is_fatal(e) { return code }
+            }
+        }
+    }
+    if is_terminal { std.sys.Stdio.write_out("\n")? }
+    if !sql.is_empty() { let _ = report("the last statement was not run, since it does not end with ;") }
+    0
+}
+
+/// The last token of `sql` as written, or nothing if there is none. A `;` in a string or a comment is not a
+/// token of its own.
+priv fn last_token(sql: str) -> view str {
+    loop (last = engine.lexer.next_token(sql, 0)) {
+        let next = engine.lexer.next_token(sql, last.to)
+        if next.kind is .End { break sql[last.from..last.to] }
+        continue(next)
+    }
+}
+
+/// Whether the database can no longer be trusted. A disk that refuses once, such as a full one, may work
+/// for the next statement. If it kept an earlier one from being undone, that one fails with `NotRun`.
+priv fn is_fatal(e: engine.database.Error) -> bool {
+    match e {
+        .NotRun(_) => true
+        .Storage(cause) => !(cause is .Disk(_))
+        .Parse(_) | .Exec(_) | .Transaction(_) => false
+    }
+}
+
+/// Runs every statement of `sql`, and prints what each gives as soon as it is done.
+priv fn execute(mut db: engine.database.Database, sql: str, csv: bool) needs { engine.disk.Disk, std.sys.Stdio } fails { engine.database.Error, std.sys.IoError } {
+    let statements = engine.parser.parse(sql) catch { e => fail engine.database.Error.Parse(e) }
+    for s in statements {
+        match db.run_statement(s)? {
+            .Rows(found) => if csv {
+                std.sys.Stdio.write_out(bloodgame.render.csv(found))?
+            } else {
+                std.sys.Stdio.write_out(bloodgame.render.table(found))?
+            }
+            .Changed(rows) => if !csv { std.sys.Stdio.write_out("$rows rows changed\n")? }
+            .Done => if !csv { std.sys.Stdio.write_out("ok\n")? }
+        }
+    }
+}
+
+priv fn run_command(mut db: engine.database.Database, command: str) needs { engine.disk.Disk, std.sys.Stdio } fails { engine.database.Error, std.sys.IoError } {
+    match command {
+        ".help" => std.sys.Stdio.write_out(help())?
+        ".tables" => {
+            for t in db.tables()? {
+                std.sys.Stdio.write_out("${t.name}\n")?
+                for index in t.indexes { std.sys.Stdio.write_out("  index ${index.name}\n")? }
+            }
+        }
+        _ => {
+            let _ = report("unknown command: $command (try .help)")
+        }
+    }
+}
+
+priv fn help() -> str {
+    """
+    End each statement with a semicolon. It may take several lines.
+
+      CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT NOT NULL, price REAL)
+      CREATE INDEX i ON t (name)       DROP TABLE t       DROP INDEX i
+      INSERT INTO t (name, price) VALUES ('tea', 2.5), ('jam', NULL)
+      UPDATE t SET price = price + 1 WHERE name LIKE 't%'
+      DELETE FROM t WHERE price IS NULL
+      SELECT ... FROM t JOIN u ON ... WHERE ... GROUP BY ... ORDER BY ... LIMIT n OFFSET n
+      COUNT, SUM, MIN, MAX and AVG
+      BEGIN, COMMIT and ROLLBACK
+      EXPLAIN SELECT ...
+
+    A row can take up to ${engine.btree.MAX_ENTRY} bytes.
+
+      .tables   list the tables and their indexes
+      .help     show this
+      .quit     leave, and roll back an open transaction
+
+    """
 }

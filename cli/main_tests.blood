@@ -1,0 +1,195 @@
+namespace bloodgame
+
+priv const ITEMS: str = "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL); INSERT INTO items (name) VALUES ('tea'), ('jam');"
+
+/// Runs the prompt on `input` and gives what it prints to standard output.
+priv fn typed(input: str) -> str needs { engine.disk.Disk, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    std.sys.Stdio.Capture.feed_text(input)
+    assert run("a.db", .None, false) == 0
+    std.sys.Stdio.Capture.stdout_text()?
+}
+
+/// Fails every `sync` call after the first `works`.
+priv layer FailingSync(works: u64): engine.disk.Disk needs { engine.disk.Disk } {
+    let left: Shared<Mutex<u64>> = Shared.new_mutex(works)
+
+    fn sync(file: engine.disk.File) fails { engine.disk.DiskError } {
+        Shared.with_mutex(left) { mut n =>
+            if n == 0 { fail .Io { path: "a.db-wal", detail: "injected failure" } }
+            n -= 1
+        }
+        engine.disk.Disk.sync(file)?
+    }
+    ..
+}
+
+test "one-shot prints a table and exits 0" {
+    provide { engine.disk.Disk.Memory, std.sys.Stdio.Capture } {
+        assert run("a.db", .Some("$ITEMS SELECT * FROM items"), false) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "ok\n2 rows changed\nid  name\n--  ----\n1   tea\n2   jam\n(2 rows)\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "csv mode prints rows only" {
+    provide { engine.disk.Disk.Memory, std.sys.Stdio.Capture } {
+        assert run("a.db", .Some("$ITEMS SELECT * FROM items"), true) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "id,name\n1,tea\n2,jam\n"
+    }
+}
+
+test "script stops at the first error and exits 1" {
+    provide { engine.disk.Disk.Memory, std.sys.Stdio.Capture } {
+        assert run("a.db", .Some("$ITEMS SELECT * FROM orders; DELETE FROM items"), false) == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == "ok\n2 rows changed\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "error: no such table: orders\n"
+        assert typed("SELECT COUNT(*) AS n FROM items;")? == "n\n-\n2\n(1 rows)\n"
+    }
+}
+
+test "parse error shows line and column" {
+    provide { engine.disk.Disk.Memory, std.sys.Stdio.Capture } {
+        assert run("a.db", .Some("SELECT 1;\nSELECT * FORM items"), false) == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "error: line 2, column 10: expected FROM, found FORM\n"
+    }
+}
+
+test "opening a locked database prints a clear error" {
+    provide { engine.disk.Disk.Memory, std.sys.Stdio.Capture } {
+        let holder = engine.database.Database.open("a.db")?
+        assert run("a.db", .Some("SELECT 1"), false) == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "error: database is locked by another process: a.db\n"
+        holder.close()?
+    }
+}
+
+test "opening a file that is no database prints a clear error" {
+    provide { engine.disk.Disk.Memory, std.sys.Stdio.Capture } {
+        let file = engine.disk.Disk.open("a.db", true)?
+        engine.disk.Disk.write_at(file, 0, "x".repeat(5000))?
+        engine.disk.Disk.close(file)
+        assert run("a.db", .None, false) == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "error: a.db is not a database\n"
+    }
+}
+
+test "a transaction left open is rolled back, and says so" {
+    provide { engine.disk.Disk.Memory, std.sys.Stdio.Capture } {
+        assert run("a.db", .Some("$ITEMS BEGIN; DELETE FROM items"), false) == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == "the open transaction was rolled back\n"
+        assert typed("BEGIN;\nDELETE FROM items;\n.quit\n")? == "ok\n2 rows changed\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "the open transaction was rolled back\n"
+        assert typed("SELECT name FROM items;")? == "name\n----\ntea\njam\n(2 rows)\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "prompt joins lines until the semicolon" {
+    provide { engine.disk.Disk.Memory, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        assert typed("SELECT 1 AS n\n;\n\n-- a note\nSELECT 2 AS n; -- done\n")? == """
+            bloodgame>       ...> n
+            -
+            1
+            (1 rows)
+            bloodgame> bloodgame> bloodgame> n
+            -
+            2
+            (1 rows)
+            bloodgame> 
+
+            """
+    }
+}
+
+test "without a terminal there is no prompt" {
+    provide { engine.disk.Disk.Memory, std.sys.Stdio.Capture } {
+        assert typed("SELECT 1 AS n;\n")? == "n\n-\n1\n(1 rows)\n"
+    }
+}
+
+test "a semicolon in a string or a comment does not end a statement" {
+    provide { engine.disk.Disk.Memory, std.sys.Stdio.Capture } {
+        assert typed("SELECT 'a;b' AS s -- ;\n, 'c;\nd' AS t;\n")? == "s    t\n---  -----\na;b  c;\\nd\n(1 rows)\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "the prompt goes on after an error" {
+    provide { engine.disk.Disk.Memory, std.sys.Stdio.Capture } {
+        assert typed("SELEC 1;\nSELECT * FROM orders;\n.nope\nSELECT 1 AS n;\n")? == "n\n-\n1\n(1 rows)\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == """
+            error: line 1, column 1: expected a statement, found SELEC
+            error: no such table: orders
+            error: unknown command: .nope (try .help)
+
+            """
+    }
+}
+
+test "a statement cut off by the end of input does not run" {
+    provide { engine.disk.Disk.Memory, std.sys.Stdio.Capture } {
+        assert run("a.db", .Some(ITEMS), true) == 0
+        assert typed("DELETE FROM items\n")? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "error: the last statement was not run, since it does not end with ;\n"
+        assert typed("SELECT COUNT(*) AS n FROM items;")? == "n\n-\n2\n(1 rows)\n"
+    }
+}
+
+test "the prompt ends once the database cannot be trusted" {
+    provide { engine.disk.Disk.Memory, std.sys.Stdio.Capture } {
+        assert run("a.db", .Some(ITEMS), true) == 0
+        std.sys.Stdio.Capture.feed_text("DELETE FROM items;\nSELECT 1;\nSELECT 2;\n")
+        // Opening syncs once.
+        provide { FailingSync(1) } { assert run("a.db", .None, false) == 1 }
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == """
+            error: cannot access a.db-wal: injected failure
+            error: not run, since an earlier statement could not be undone: cannot access a.db-wal: injected failure
+            error: cannot access a.db-wal: injected failure
+
+            """
+    }
+}
+
+test ".tables lists tables with their indexes" {
+    provide { engine.disk.Disk.Memory, std.sys.Stdio.Capture } {
+        assert run("a.db", .Some("$ITEMS CREATE INDEX items_name ON items (name); CREATE TABLE notes (body TEXT)"), true) == 0
+        assert typed(".tables\n")? == "items\n  index items_name\nnotes\n"
+    }
+}
+
+test ".help names the row size limit" {
+    provide { engine.disk.Disk.Memory, std.sys.Stdio.Capture } {
+        assert typed(".help\n")?.contains(" ${engine.btree.MAX_ENTRY} bytes")
+    }
+}
+
+test "arguments" {
+    let args = cli.parse<Args>(["shop.db", "SELECT 1", "--csv"])?
+    assert args.db == "shop.db" && args.sql == .Some("SELECT 1") && args.file == .None && args.csv
+    let args = cli.parse<Args>(["shop.db", "-f", "setup.sql"])?
+    assert args.sql == .None && args.file == .Some("setup.sql") && !args.csv
+    for line in ["shop.db SELECT -f setup.sql", "--csv"] {
+        let usage = try cli.parse<Args>(line.split(" "))
+        assert usage is .Err(_)
+        if usage is .Err(u) { assert u.code == 2 }
+    }
+}
+
+test "a script comes from its file, and one that cannot be read is an error" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("setup.sql", "SELECT 1")?
+        assert script(cli.parse<Args>(["shop.db", "-f", "setup.sql"])?)? == .Some("SELECT 1")
+        assert script(cli.parse<Args>(["shop.db"])?)? == .None
+        let missing = try { script(cli.parse<Args>(["shop.db", "-f", "missing.sql"])?)?.is_none() } catch {
+            std.sys.IoError { kind, .. } => kind is .NotFound
+            _ => ?
+        }
+        assert missing
+    }
+}

@@ -1,0 +1,74 @@
+namespace bloodgame.message
+
+priv fn assert_texts(cases: [(engine.database.Error, str)]) needs { std.test.Asserts } {
+    for (e, want) in cases { std.test.assert_eq(want, text(e), want) }
+}
+
+test "parse and transaction errors" {
+    assert_texts([
+        (.Parse(engine.parser.ParseError { at: 9, line: 1, column: 10, message: "expected FROM, found FORM" }), "line 1, column 10: expected FROM, found FORM"),
+        (.Transaction("no transaction is open"), "no transaction is open"),
+    ])
+}
+
+test "query errors" {
+    assert_texts([
+        (.Exec(.NoSuchColumn("qty")), "no such column: qty"),
+        (.Exec(.AmbiguousColumn("id")), "ambiguous column, put its table in front: id"),
+        (.Exec(.Overflow), "a result does not fit in an INTEGER"),
+        (.Exec(.Misuse("LIKE needs text on both sides")), "LIKE needs text on both sides"),
+    ])
+}
+
+test "schema errors" {
+    assert_texts([
+        (.Exec(.Schema(.TableExists("items"))), "table already exists: items"),
+        (.Exec(.Schema(.NoSuchTable("orders"))), "no such table: orders"),
+        (.Exec(.Schema(.IndexExists("by_name"))), "index already exists: by_name"),
+        (.Exec(.Schema(.NoSuchIndex("by_name"))), "no such index: by_name"),
+        (.Exec(.Schema(.NoSuchColumn("qty"))), "no such column: qty"),
+        (.Exec(.Schema(.BadSchema("two primary keys"))), "two primary keys"),
+    ])
+}
+
+test "row errors" {
+    assert_texts([
+        (.Exec(.Schema(.TooLarge { table: "items", bytes: 2048, max: 1012 })), "a row cannot be larger than 1012 bytes (this one is 2048)"),
+        (.Exec(.Schema(.ColumnCount { table: "items", want: 3, got: 2 })), "wrong number of values for items: expected 3, found 2"),
+        (.Exec(.Schema(.TypeMismatch { column: "qty", want: .Integer })), "column qty only takes INTEGER"),
+        (.Exec(.Schema(.TypeMismatch { column: "price", want: .Real })), "column price only takes REAL"),
+        (.Exec(.Schema(.TypeMismatch { column: "name", want: .Text })), "column name only takes TEXT"),
+        (.Exec(.Schema(.NotNull("name"))), "column name cannot be NULL"),
+        (.Exec(.Schema(.DuplicateKey { table: "items", row_id: 7 })), "items already has a row with primary key 7"),
+        (.Exec(.Schema(.PrimaryKeyChanged { table: "items", row_id: 7 })), "cannot change primary key 7 of items"),
+        (.Exec(.Schema(.NoSuchRow { table: "items", row_id: 7 })), "items has no row 7"),
+        (.Exec(.Schema(.NoRowIdLeft("items"))), "items has no row ids left"),
+    ])
+}
+
+test "tree errors" {
+    assert_texts([
+        (.Exec(.Schema(.Tree(.TooLarge { bytes: 2048, max: 1012 }))), "a name or an index entry cannot be larger than 1012 bytes (this one is 2048)"),
+        (.Exec(.Schema(.Tree(.InvalidKey("not a record")))), "invalid key: not a record"),
+        (.Exec(.Schema(.Tree(.Duplicate))), "the key is already there"),
+        (.Exec(.Schema(.Tree(.Pager(.NoTransaction)))), "no transaction is open"),
+    ])
+}
+
+test "storage errors" {
+    assert_texts([
+        (.Storage(.NotADatabase("shop.db")), "shop.db is not a database"),
+        (.Storage(.Corrupt { page: 7, what: "cut short" }), "the database is damaged at page 7: cut short"),
+        (.Storage(.Disk(.NotFound("shop.db"))), "no such file or directory: shop.db"),
+        (.Storage(.Disk(.Locked("shop.db"))), "database is locked by another process: shop.db"),
+        (.Storage(.Disk(.Io { path: "shop.db", detail: "No space left on device" })), "cannot access shop.db: No space left on device"),
+        (.Storage(.NoTransaction), "no transaction is open"),
+        (.Storage(.InTransaction), "a transaction is already open"),
+        (.Storage(.InvalidOptions), "the cache size is not valid"),
+        (.NotRun(.Disk(.Locked("shop.db"))), "not run, since an earlier statement could not be undone: database is locked by another process: shop.db"),
+    ])
+}
+
+test "a message is one line" {
+    assert text(.Exec(.Schema(.NoSuchTable("a\nb")))) == "no such table: a\\nb"
+}

@@ -1,0 +1,61 @@
+/// The rows of a query as text.
+namespace bloodgame.render
+
+/// Rows as aligned columns under a header, with the number of rows at the end. Line breaks and other
+/// control characters show as escapes such as `\n`, so they cannot break the alignment.
+pub fn table(found: engine.exec.Rows) -> str {
+    let header = [std.text.escape_term_hazards(name) for name in found.columns]
+    let rows = [[std.text.escape_term_hazards(cell(v)) for v in row] for row in found.rows]
+    let widths = [std.text.str_width(name) for name in header]
+    for row in rows {
+        for i in 0..row.len() { widths[i] = std.num.max(widths[i], std.text.str_width(row[i])) }
+    }
+    let out = ""
+    push_line(mut out, header, widths)
+    push_line(mut out, ["-".repeat(width) for width in widths], widths)
+    for row in rows { push_line(mut out, row, widths) }
+    out.push("(${rows.len()} rows)\n")
+    out
+}
+
+/// The last cell gets no padding, which would only be white space at the end of the line.
+priv fn push_line(mut out: str, cells: [str], widths: [u64]) {
+    for i in 0..cells.len() {
+        if i > 0 { out.push("${" ".repeat(widths[i - 1] - std.text.str_width(cells[i - 1]))}  ") }
+        out.push(cells[i])
+    }
+    out.push("\n")
+}
+
+/// Rows as CSV by RFC 4180, but with `\n` line ends, under a header. `NULL` is an empty field.
+pub fn csv(found: engine.exec.Rows) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    push_record(mut out, found.columns)
+    for row in found.rows { push_record(mut out, [if v is .Null { "" } else { cell(v) } for v in row]) }
+    out
+}
+
+priv fn push_record(mut out: std.bytes.Bytes, fields: [str]) {
+    // Bare, this would be a blank line, which many readers skip.
+    if fields.len() == 1 && fields[0].is_empty() { out.push_str("\"\"") }
+    for i in 0..fields.len() {
+        if i > 0 { out.push_byte(',') }
+        csv.write_field(mut out, fields[i], csv.Options.rfc4180())
+    }
+    out.push_byte('\n')
+}
+
+/// A value as text. A real has a point or an exponent even if it is whole, and as few digits as read back
+/// to the same number.
+priv fn cell(v: engine.value.Value) -> str {
+    match v {
+        .Null => "NULL"
+        .Int(i) => "$i"
+        .Real(r) => {
+            let out = ""
+            std.text.push_f64_shortest(mut out, r)
+            out
+        }
+        .Text(s) => s.clone()
+    }
+}

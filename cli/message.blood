@@ -1,0 +1,81 @@
+/// Errors in words for a person. No match here has a catch-all arm, so a new kind of error does not compile
+/// until it has a message.
+namespace bloodgame.message
+
+/// Says in one line what went wrong.
+pub fn text(e: engine.database.Error) -> str {
+    // Names and quoted SQL may hold line breaks.
+    std.text.escape_term_hazards(match e {
+        .Parse(cause) => "line ${cause.line}, column ${cause.column}: ${cause.message}"
+        .Exec(cause) => exec_text(cause)
+        .Storage(cause) => storage_text(cause)
+        .NotRun(cause) => "not run, since an earlier statement could not be undone: ${storage_text(cause)}"
+        .Transaction(why) => why.clone()
+    })
+}
+
+priv fn exec_text(e: engine.exec.ExecError) -> str {
+    match e {
+        .Schema(cause) => schema_text(cause)
+        .NoSuchColumn(name) => "no such column: $name"
+        .AmbiguousColumn(name) => "ambiguous column, put its table in front: $name"
+        .Overflow => "a result does not fit in an INTEGER"
+        .Misuse(why) => why.clone()
+    }
+}
+
+priv fn schema_text(e: engine.catalog.SchemaError) -> str {
+    match e {
+        .Tree(cause) => tree_text(cause)
+        .TableExists(name) => "table already exists: $name"
+        .NoSuchTable(name) => "no such table: $name"
+        .IndexExists(name) => "index already exists: $name"
+        .NoSuchIndex(name) => "no such index: $name"
+        .NoSuchColumn(name) => "no such column: $name"
+        .BadSchema(why) => why.clone()
+        .TooLarge { bytes, max, .. } => "a row cannot be larger than $max bytes (this one is $bytes)"
+        .ColumnCount { table, want, got } => "wrong number of values for $table: expected $want, found $got"
+        .TypeMismatch { column, want } => "column $column only takes ${type_text(want)}"
+        .NotNull(column) => "column $column cannot be NULL"
+        .DuplicateKey { table, row_id } => "$table already has a row with primary key $row_id"
+        .PrimaryKeyChanged { table, row_id } => "cannot change primary key $row_id of $table"
+        .NoSuchRow { table, row_id } => "$table has no row $row_id"
+        .NoRowIdLeft(table) => "$table has no row ids left"
+    }
+}
+
+priv fn type_text(kind: engine.value.ColumnType) -> str {
+    match kind {
+        .Integer => "INTEGER"
+        .Real => "REAL"
+        .Text => "TEXT"
+    }
+}
+
+priv fn tree_text(e: engine.btree.TreeError) -> str {
+    match e {
+        .Pager(cause) => storage_text(cause)
+        .TooLarge { bytes, max } => "a name or an index entry cannot be larger than $max bytes (this one is $bytes)"
+        .InvalidKey(what) => "invalid key: $what"
+        .Duplicate => "the key is already there"
+    }
+}
+
+priv fn storage_text(e: engine.pager.PagerError) -> str {
+    match e {
+        .NotADatabase(path) => "$path is not a database"
+        .Corrupt { page, what } => "the database is damaged at page $page: $what"
+        .Disk(cause) => disk_text(cause)
+        .NoTransaction => "no transaction is open"
+        .InTransaction => "a transaction is already open"
+        .InvalidOptions => "the cache size is not valid"
+    }
+}
+
+priv fn disk_text(e: engine.disk.DiskError) -> str {
+    match e {
+        .NotFound(path) => "no such file or directory: $path"
+        .Locked(path) => "database is locked by another process: $path"
+        .Io { path, detail } => "cannot access $path: $detail"
+    }
+}

@@ -1,0 +1,53 @@
+namespace bloodgame.render
+
+priv fn found(columns: Vec<str>, rows: Vec<Vec<engine.value.Value>>) -> engine.exec.Rows { engine.exec.Rows { columns: columns.clone(), rows: rows.clone() } }
+
+test "table aligns columns" {
+    let rows = found(["id", "name"], [[.Int(1), .Text("tea")], [.Int(1000), .Text("jam")]])
+    assert table(rows) == """
+        id    name
+        ----  ----
+        1     tea
+        1000  jam
+        (2 rows)
+
+        """
+}
+
+test "table shows NULL and row count" {
+    assert table(found(["qty"], [[.Null]])) == "qty\n----\nNULL\n(1 rows)\n"
+    assert table(found(["qty"], [])) == "qty\n---\n(0 rows)\n"
+}
+
+test "non-ASCII text aligns by display width" {
+    let rows = found(["name", "n"], [[.Text("日本茶"), .Int(1)], [.Text("café"), .Int(2)], [.Text("e\u{301}"), .Int(3)]])
+    assert table(rows) == "name    n\n------  -\n日本茶  1\ncafé    2\ne\u{301}       3\n(3 rows)\n"
+}
+
+test "table escapes line breaks, tabs and control characters" {
+    assert table(found(["a\nb", "n"], [[.Text("x\ty\r\n\u{1B}[2J"), .Int(1)]])) == """
+        a\\nb             n
+        ---------------  -
+        x\\ty\\r\\n\\x1b[2J  1
+        (1 rows)
+
+        """
+}
+
+test "a real always reads back as a real" {
+    let reals: Vec<f64> = [2.0, 0.1, -0.0, 1e300, 1.5e-7]
+    assert std.text.join([cell(.Real(r)) for r in reals], " ") == "2.0 0.1 -0.0 1e300 1.5e-7"
+}
+
+test "csv quotes commas, quotes and newlines" {
+    let rows = found(["id", "a,b"], [[.Int(1), .Text("x,y")], [.Real(2.0), .Text("say \"hi\"")], [.Null, .Text("two\nlines")]])
+    assert csv(rows).to_str()? == "id,\"a,b\"\n1,\"x,y\"\n2.0,\"say \"\"hi\"\"\"\n,\"two\nlines\"\n"
+}
+
+test "csv keeps a row whose only field is empty" {
+    assert csv(found(["name"], [[.Null], [.Text("tea")]])).to_str()? == "name\n\"\"\ntea\n"
+}
+
+test "csv without rows is a header" {
+    assert csv(found(["id", "name"], [])).to_str()? == "id,name\n"
+}
