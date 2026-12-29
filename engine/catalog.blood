@@ -1,0 +1,402 @@
+/// Tables and indexes: what they are called, what their columns hold, and which trees they live in.
+///
+/// The schema is itself a tree, rooted at page 2 and ordered as records. A table's root page never
+/// changes, so it serves as the table's id and leads the key of everything that belongs to it. The
+/// table, its columns and its indexes then lie together, in that order:
+///
+/// | Entry  | Key                           | Value                                           |
+/// |--------|-------------------------------|-------------------------------------------------|
+/// | table  | `(table root, 0, 0)`          | `(name)`                                        |
+/// | column | `(table root, 1, position)`   | `(name, SQL type, is NOT NULL, is primary key)` |
+/// | index  | `(table root, 2, index root)` | `(name, position of its column)`                |
+///
+/// Keys and values are records (see [[engine.record]]). Positions count from 0, and the two flags
+/// are 0 or 1.
+///
+/// A table's tree maps row ids to rows. An index's tree has the key `(column value, row id)` for each
+/// row, `Null` included, and no values.
+namespace engine.catalog
+
+priv const SCHEMA: engine.btree.Tree = engine.btree.Tree { root: engine.pager.PageId { n: 2 }, kind: .Record }
+
+priv const TABLE: i64 = 0
+priv const COLUMN: i64 = 1
+priv const INDEX: i64 = 2
+
+/// A column as `CREATE TABLE` declares it.
+@derive(Eq, Show)
+pub struct Column {
+    pub name: str
+    pub kind: engine.value.ColumnType
+    pub not_null: bool = false
+    /// Makes this column the row id. It must be the only one, and an `Integer`.
+    pub primary_key: bool = false
+}
+
+/// A table. Without a primary key its row ids are hidden: they are in no column and no stored row.
+@derive(Eq, Show)
+pub struct Table {
+    pub name: str
+    pub columns: Vec<Column>
+    /// Rows as [[engine.record.encode]] writes them, by row id.
+    pub tree: engine.btree.Tree
+    pub indexes: Vec<Index>
+}
+
+/// An index on one column of a table.
+@derive(Eq, Show)
+pub struct Index {
+    pub name: str
+    pub table: str
+    /// The position of the column in `Table.columns`.
+    pub column: u64
+    pub tree: engine.btree.Tree
+}
+
+/// The schema, read into memory.
+///
+/// Every change to the schema or to a row needs an open transaction, which the caller begins and
+/// ends. A change that fails with `SchemaError.Tree` may be half done, with an index out of step with
+/// its table, so roll the transaction back. Any other failure has changed nothing.
+///
+/// A rollback does not reach this copy of the schema. After one, replace it with a new
+/// [[Catalog.load]].
+pub struct Catalog { pub tables: Vec<Table> }
+
+/// Why a catalog call failed.
+@derive(Show)
+pub enum SchemaError {
+    /// A tree refused, or the stored schema is damaged. A row or index entry that does not fit in a
+    /// page is `TreeError.TooLarge`.
+    Tree(engine.btree.TreeError)
+    TableExists { name: str }
+    NoSuchTable { name: str }
+    IndexExists { name: str }
+    NoSuchIndex { name: str }
+    NoSuchColumn { name: str }
+    /// The columns cannot make a table.
+    BadSchema { why: str }
+    /// The row has more or fewer values than the table has columns.
+    ColumnCount { table: str, want: u64, got: u64 }
+    TypeMismatch { column: str, want: engine.value.ColumnType }
+    /// `Null` was given for a `NOT NULL` column.
+    NotNull { column: str }
+    DuplicateKey { table: str, row_id: i64 }
+    /// An update gave the row a different primary key. Delete the row and insert it again instead.
+    PrimaryKeyChanged { table: str, row_id: i64 }
+    NoSuchRow { table: str, row_id: i64 }
+    /// The table has a row with the highest possible id, so none can be assigned after it.
+    NoRowIdLeft { table: str }
+}
+
+/// Reads the schema. In a new database this first commits an empty one, so no transaction may be open.
+pub fn Catalog.load(mut p: engine.pager.Pager) -> Catalog needs { engine.disk.Disk } fails { SchemaError } {
+    try {
+        if p.page_count() == 1 { create_schema(mut p)? }
+        Catalog { tables: read_tables(mut p)? }
+    } catch { e => fail .Tree(e) }
+}
+
+/// Finds a table by name. Names of every kind match without regard to ASCII case.
+pub fn Catalog.table(c: Catalog, name: str) -> Option<view Table> {
+    let at = c.tables.find_index({ t => t.name.eq_ignore_ascii_case(name) }) ?? return .None
+    c.tables.get_view(at)
+}
+
+/// The position of the column called `name`.
+pub fn Table.column(t: Table, name: str) -> Option<u64> {
+    t.columns.find_index { column => column.name.eq_ignore_ascii_case(name) }
+}
+
+/// Adds an empty table.
+pub fn Catalog.create_table(mut c: Catalog, mut p: engine.pager.Pager, name: str, columns: [Column]) needs { engine.disk.Disk } fails { SchemaError } {
+    c.check_unused(name)?
+    check_columns(columns)?
+    try {
+        let root = page_value(engine.btree.Tree.create(mut p, .RowId)?.root)
+        SCHEMA.insert(mut p, encoded([root.clone(), .Int(TABLE), .Int(0)]), encoded([.Text(name.clone())]))?
+        for i in 0..columns.len() {
+            let column = columns[i]
+            SCHEMA.insert(mut p, encoded([root.clone(), .Int(COLUMN), .Int(i.to_i64())]), encoded([
+                .Text(column.name.clone())
+                .Text(type_name(column.kind))
+                .Int(if column.not_null { 1 } else { 0 })
+                .Int(if column.primary_key { 1 } else { 0 })
+            ]))?
+        }
+        c.tables = read_tables(mut p)?
+    } catch { e => fail .Tree(e) }
+}
+
+/// Removes a table with its rows and indexes, and frees their pages.
+pub fn Catalog.drop_table(mut c: Catalog, mut p: engine.pager.Pager, name: str) needs { engine.disk.Disk } fails { SchemaError } {
+    let t = c.require_table(name)?
+    try {
+        for index in t.indexes { remove_index(mut p, t, index)? }
+        for i in 0..t.columns.len() { remove_entry(mut p, SCHEMA, [page_value(t.tree.root), .Int(COLUMN), .Int(i.to_i64())])? }
+        remove_entry(mut p, SCHEMA, [page_value(t.tree.root), .Int(TABLE), .Int(0)])?
+        t.tree.destroy(mut p)?
+        c.tables = read_tables(mut p)?
+    } catch { e => fail .Tree(e) }
+}
+
+/// Adds an index on one column, with an entry for every row already in the table.
+pub fn Catalog.create_index(mut c: Catalog, mut p: engine.pager.Pager, name: str, table: str, column: str) needs { engine.disk.Disk } fails { SchemaError } {
+    c.check_unused(name)?
+    let t = c.require_table(table)?
+    let at = t.column(column) ?? fail .NoSuchColumn(column.clone())
+    try {
+        let tree = engine.btree.Tree.create(mut p, .Record)?
+        SCHEMA.insert(mut p, encoded([page_value(t.tree.root), .Int(INDEX), page_value(tree.root)]), encoded([.Text(name.clone()), .Int(at.to_i64())]))?
+        let rows = t.tree.scan(mut p, .None, .None)?
+        let key = std.bytes.Bytes.new()
+        let data = std.bytes.Bytes.new()
+        while rows.next(mut p, mut key, mut data)? {
+            let id = engine.btree.decode_row_id(key) catch { e => fail corrupt(t.tree, e.what) }
+            tree.insert(mut p, encoded([t.decode_row(data)?[at].clone(), .Int(id)]), b"")?
+        }
+        c.tables = read_tables(mut p)?
+    } catch { e => fail .Tree(e) }
+}
+
+/// Removes an index and frees its pages.
+pub fn Catalog.drop_index(mut c: Catalog, mut p: engine.pager.Pager, name: str) needs { engine.disk.Disk } fails { SchemaError } {
+    for t in c.tables {
+        let at = t.find_index(name) ?? continue
+        try {
+            remove_index(mut p, t, t.indexes[at])?
+            c.tables = read_tables(mut p)?
+        } catch { e => fail .Tree(e) }
+        return
+    }
+    fail .NoSuchIndex(name.clone())
+}
+
+/// Adds a row to a table and its indexes, and returns its row id. That is the primary key, or one
+/// more than the last row id if the key is `Null` or the table has none. An `Int` for a `Real` column
+/// is stored as a `Real`, and the primary key is stored in its column.
+pub fn Catalog.insert_row(c: Catalog, mut p: engine.pager.Pager, table: str, move row: Vec<engine.value.Value>) -> i64 needs { engine.disk.Disk } fails { SchemaError } {
+    let t = c.require_table(table)?
+    let fitted = t.fit(move row)?
+    let key = t.primary_key()
+    let id = if key is .Some(at) && fitted[at] is .Int(id) { id } else { t.next_row_id(mut p)? }
+    if key is .Some(at) { fitted[at] = .Int(id) }
+    t.tree.insert(mut p, engine.btree.encode_row_id(id), encoded(fitted)) catch {
+        engine.btree.TreeError.Duplicate => fail .DuplicateKey { table: t.name.clone(), row_id: id }
+        e => fail .Tree(e)
+    }
+    t.add_to_indexes(mut p, id, fitted) catch { e => fail .Tree(e) }
+    id
+}
+
+/// Replaces the row `row_id`, which keeps its id. The new row must hold that id as its primary key.
+pub fn Catalog.update_row(c: Catalog, mut p: engine.pager.Pager, table: str, row_id: i64, move row: Vec<engine.value.Value>) needs { engine.disk.Disk } fails { SchemaError } {
+    let t = c.require_table(table)?
+    let fitted = t.fit(move row)?
+    if t.primary_key() is .Some(at) && fitted[at] != .Int(row_id) {
+        fail .PrimaryKeyChanged { table: t.name.clone(), row_id }
+    }
+    t.remove_row(mut p, row_id)?
+    try {
+        t.tree.insert(mut p, engine.btree.encode_row_id(row_id), encoded(fitted))?
+        t.add_to_indexes(mut p, row_id, fitted)?
+    } catch { e => fail .Tree(e) }
+}
+
+/// Removes the row `row_id` from a table and its indexes.
+pub fn Catalog.delete_row(c: Catalog, mut p: engine.pager.Pager, table: str, row_id: i64) needs { engine.disk.Disk } fails { SchemaError } {
+    c.require_table(table)?.remove_row(mut p, row_id)?
+}
+
+priv fn Catalog.require_table(c: Catalog, name: str) -> view Table fails { SchemaError } {
+    c.table(name) ?? fail .NoSuchTable(name.clone())
+}
+
+/// Refuses a name that is taken. Tables and indexes share their names, as in SQLite.
+priv fn Catalog.check_unused(c: Catalog, name: str) fails { SchemaError } {
+    if c.table(name) is .Some(_) { fail .TableExists(name.clone()) }
+    for t in c.tables {
+        if t.find_index(name) is .Some(_) { fail .IndexExists(name.clone()) }
+    }
+}
+
+/// The position in `indexes` of the one called `name`.
+priv fn Table.find_index(t: Table, name: str) -> Option<u64> {
+    t.indexes.find_index { index => index.name.eq_ignore_ascii_case(name) }
+}
+
+/// The position of the primary key column.
+priv fn Table.primary_key(t: Table) -> Option<u64> { t.columns.find_index { column => column.primary_key } }
+
+/// Checks `row` against the columns, and converts each value to its column's type.
+priv fn Table.fit(t: Table, move row: Vec<engine.value.Value>) -> Vec<engine.value.Value> fails { SchemaError } {
+    if row.len() != t.columns.len() {
+        fail .ColumnCount { table: t.name.clone(), want: t.columns.len(), got: row.len() }
+    }
+    let fitted = []
+    for value in move row {
+        let column = t.columns[fitted.len()]
+        fitted.push(engine.value.coerce(move value, column.kind) catch {
+            e => fail .TypeMismatch { column: column.name.clone(), want: e.want }
+        })
+    }
+    for i in 0..fitted.len() {
+        let column = t.columns[i]
+        // A `Null` primary key asks for the next row id, so it never breaks `NOT NULL`.
+        if column.not_null && !column.primary_key && fitted[i] is .Null { fail .NotNull(column.name.clone()) }
+    }
+    fitted
+}
+
+priv fn Table.next_row_id(t: Table, mut p: engine.pager.Pager) -> i64 needs { engine.disk.Disk } fails { SchemaError } {
+    let last = t.tree.last_row_id(mut p) catch { e => fail .Tree(e) }
+    last.checked_add(1) catch { _ => fail .NoRowIdLeft(t.name.clone()) }
+}
+
+/// Reads a stored row, which must have a value for every column.
+priv fn Table.decode_row(t: Table, data: [u8]) -> Vec<engine.value.Value> fails { engine.btree.TreeError } {
+    let row = engine.record.decode(data) catch { e => fail corrupt(t.tree, e.what) }
+    if row.len() != t.columns.len() { fail corrupt(t.tree, "row does not match its table") }
+    row
+}
+
+priv fn Table.add_to_indexes(t: Table, mut p: engine.pager.Pager, id: i64, row: [engine.value.Value]) needs { engine.disk.Disk } fails { engine.btree.TreeError } {
+    for index in t.indexes { index.tree.insert(mut p, encoded([row[index.column].clone(), .Int(id)]), b"")? }
+}
+
+/// Takes a row out of the table and its indexes.
+priv fn Table.remove_row(t: Table, mut p: engine.pager.Pager, id: i64) needs { engine.disk.Disk } fails { SchemaError } {
+    let key = engine.btree.encode_row_id(id)
+    let data = std.bytes.Bytes.new()
+    let found = t.tree.get(mut p, key, mut data) catch { e => fail .Tree(e) }
+    if !found { fail .NoSuchRow { table: t.name.clone(), row_id: id } }
+    try {
+        let row = t.decode_row(data)?
+        for index in t.indexes { remove_entry(mut p, index.tree, [row[index.column].clone(), .Int(id)])? }
+        let _ = t.tree.remove(mut p, key)?
+    } catch { e => fail .Tree(e) }
+}
+
+/// Takes an index out of the schema and frees its pages.
+priv fn remove_index(mut p: engine.pager.Pager, t: Table, index: Index) needs { engine.disk.Disk } fails { engine.btree.TreeError } {
+    remove_entry(mut p, SCHEMA, [page_value(t.tree.root), .Int(INDEX), page_value(index.tree.root)])?
+    index.tree.destroy(mut p)?
+}
+
+/// Removes a key that only damage could have lost.
+priv fn remove_entry(mut p: engine.pager.Pager, tree: engine.btree.Tree, key: [engine.value.Value]) needs { engine.disk.Disk } fails { engine.btree.TreeError } {
+    if !tree.remove(mut p, encoded(key))? { fail corrupt(tree, "entry is missing") }
+}
+
+/// Refuses columns that cannot make a table.
+priv fn check_columns(columns: [Column]) fails { SchemaError } {
+    if columns.is_empty() { fail .BadSchema("a table needs a column") }
+    let has_key = false
+    for i in 0..columns.len() {
+        let column = columns[i]
+        for other in columns[..i] {
+            if other.name.eq_ignore_ascii_case(column.name) { fail .BadSchema("two columns are called ${column.name}") }
+        }
+        if column.primary_key {
+            if has_key { fail .BadSchema("a table can have only one primary key") }
+            if column.kind != .Integer { fail .BadSchema("the primary key must be an INTEGER") }
+            has_key = true
+        }
+    }
+}
+
+/// Commits an empty schema to a new database. The first page ever allocated is page 2.
+priv fn create_schema(mut p: engine.pager.Pager) needs { engine.disk.Disk } fails { engine.btree.TreeError } {
+    p.begin() catch { e => fail .Pager(e) }
+    try {
+        let _ = engine.btree.Tree.create(mut p, SCHEMA.kind)?
+        p.commit() catch { e => fail engine.btree.TreeError.Pager(e) }
+    } catch { e => {
+        p.rollback() catch { worse => fail .Pager(worse) }
+        fail e
+    } }
+}
+
+/// Reads every table from the schema tree. Schema changes end with this too, so the copy in memory
+/// is always what a new `load` would give.
+priv fn read_tables(mut p: engine.pager.Pager) -> Vec<Table> needs { engine.disk.Disk } fails { engine.btree.TreeError } {
+    let tables: Vec<Table> = []
+    let cursor = SCHEMA.scan(mut p, .None, .None)?
+    let key = std.bytes.Bytes.new()
+    let value = std.bytes.Bytes.new()
+    while cursor.next(mut p, mut key, mut value)? {
+        add_entry(mut tables, key, value) catch { e => fail corrupt(SCHEMA, e.what) }
+    }
+    tables
+}
+
+/// Adds what one entry of the schema tree describes. Its table's own entry must have come before.
+priv fn add_entry(mut tables: Vec<Table>, key: [u8], value: [u8]) fails { engine.record.Corrupt } {
+    let id = engine.record.decode(key)?
+    let fields = engine.record.decode(value)?
+    let root = page_at(id, 0)?
+    let name = text_at(fields, 0)?
+    if int_at(id, 1)? == TABLE {
+        tables.push(Table { name: move name, columns: [], tree: engine.btree.Tree { root, kind: .RowId }, indexes: [] })
+        return
+    }
+    let at = tables.find_index({ t => t.tree.root == root }) ?? fail engine.record.Corrupt { what: "entry has no table" }
+    match int_at(id, 1)? {
+        COLUMN => tables[at].columns.push(Column {
+            name: move name
+            kind: type_at(fields, 1)?
+            not_null: int_at(fields, 2)? != 0
+            primary_key: int_at(fields, 3)? != 0
+        })
+        INDEX => {
+            let column = int_at(fields, 1)?
+            if column < 0 || column.to_u64() >= tables[at].columns.len() { fail engine.record.Corrupt { what: "index has no column" } }
+            let table = tables[at].name.clone()
+            let tree = engine.btree.Tree { root: page_at(id, 2)?, kind: .Record }
+            tables[at].indexes.push(Index { name: move name, table: move table, column: column.to_u64(), tree })
+        }
+        _ => fail engine.record.Corrupt { what: "unknown schema entry" }
+    }
+}
+
+priv fn int_at(row: [engine.value.Value], i: u64) -> i64 fails { engine.record.Corrupt } {
+    if i < row.len() && row[i] is .Int(n) { n } else { fail engine.record.Corrupt { what: "schema entry lacks a number" } }
+}
+
+priv fn text_at(row: [engine.value.Value], i: u64) -> str fails { engine.record.Corrupt } {
+    if i < row.len() && row[i] is .Text(s) { s.clone() } else { fail engine.record.Corrupt { what: "schema entry lacks a text" } }
+}
+
+/// Reads the root of a tree, which is never the schema's own page or one before it.
+priv fn page_at(row: [engine.value.Value], i: u64) -> engine.pager.PageId fails { engine.record.Corrupt } {
+    let n = int_at(row, i)?
+    if n <= SCHEMA.root.n.to_i64() || n > std.u32.MAX.to_i64() { fail engine.record.Corrupt { what: "impossible root page" } }
+    engine.pager.PageId { n: n.to_u32() }
+}
+
+priv fn page_value(page: engine.pager.PageId) -> engine.value.Value { .Int(page.n.to_i64()) }
+
+priv fn type_at(row: [engine.value.Value], i: u64) -> engine.value.ColumnType fails { engine.record.Corrupt } {
+    match text_at(row, i)? {
+        "INTEGER" => .Integer
+        "REAL" => .Real
+        "TEXT" => .Text
+        _ => fail engine.record.Corrupt { what: "unknown column type" }
+    }
+}
+
+priv fn type_name(kind: engine.value.ColumnType) -> str {
+    match kind {
+        .Integer => "INTEGER"
+        .Real => "REAL"
+        .Text => "TEXT"
+    }
+}
+
+priv fn encoded(row: [engine.value.Value]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    engine.record.encode(row, mut out)
+    out
+}
+
+priv fn corrupt(tree: engine.btree.Tree, what: str) -> engine.btree.TreeError { .Pager(.Corrupt { page: tree.root.n, what: what.clone() }) }

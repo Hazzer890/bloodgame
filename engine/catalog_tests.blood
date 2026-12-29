@@ -1,0 +1,493 @@
+namespace engine.catalog
+
+/// The catalog of a new database, in an open transaction.
+priv fn new_catalog() -> (engine.pager.Pager, Catalog) needs { engine.disk.Disk } fails { engine.pager.PagerError, SchemaError } {
+    let p = engine.pager.Pager.open("a.db", engine.pager.Options {})?
+    let c = Catalog.load(mut p)?
+    p.begin()?
+    (move p, move c)
+}
+
+/// Adds `customers`, with an `INTEGER PRIMARY KEY`, an index on each other column, and no rows.
+priv fn create_customers(mut c: Catalog, mut p: engine.pager.Pager) needs { engine.disk.Disk } fails { SchemaError } {
+    c.create_table(mut p, "customers", [
+        Column { name: "id", kind: .Integer, primary_key: true }
+        Column { name: "name", kind: .Text, not_null: true }
+        Column { name: "score", kind: .Real }
+    ])?
+    c.create_index(mut p, "by_name", "customers", "name")?
+    c.create_index(mut p, "by_score", "customers", "score")?
+}
+
+/// Adds `notes`, whose row id is hidden.
+priv fn create_notes(mut c: Catalog, mut p: engine.pager.Pager) needs { engine.disk.Disk } fails { SchemaError } {
+    c.create_table(mut p, "notes", [Column { name: "body", kind: .Text }])?
+}
+
+priv fn customer(id: engine.value.Value, name: str, score: f64) -> Vec<engine.value.Value> {
+    [id.clone(), .Text(name.clone()), .Real(score)]
+}
+
+/// Every key and value of `t` in order.
+priv fn entries(t: engine.btree.Tree, mut p: engine.pager.Pager) -> Vec<(Vec<u8>, Vec<u8>)> needs { engine.disk.Disk } fails { engine.btree.TreeError } {
+    let found = []
+    let key = std.bytes.Bytes.new()
+    let value = std.bytes.Bytes.new()
+    let cursor = t.scan(mut p, .None, .None)?
+    while cursor.next(mut p, mut key, mut value)? { found.push((key.view_of().to_vec(), value.view_of().to_vec())) }
+    found
+}
+
+priv fn find_table(c: Catalog, name: str) -> view Table fails { SchemaError } { c.table(name) ?? fail .NoSuchTable(name.clone()) }
+
+/// Every row of `table`, each led by its row id.
+priv fn rows(c: Catalog, mut p: engine.pager.Pager, table: str) -> Vec<Vec<engine.value.Value>> needs { engine.disk.Disk } fails { engine.btree.TreeError, engine.record.Corrupt, SchemaError } {
+    let found = []
+    for (key, value) in move entries(find_table(c, table)?.tree, mut p)? {
+        let row: Vec<engine.value.Value> = [.Int(engine.btree.decode_row_id(key)?)]
+        row.append_move(engine.record.decode(value)?)
+        found.push(move row)
+    }
+    found
+}
+
+/// Fails a check unless each index of `table` holds exactly the table's values, in order.
+priv fn assert_indexed(c: Catalog, mut p: engine.pager.Pager, table: str) needs { engine.disk.Disk } fails { engine.btree.TreeError, engine.record.Corrupt, SchemaError } {
+    let stored = rows(c, mut p, table)?
+    for index in find_table(c, table)?.indexes {
+        let want = [[row[index.column + 1].clone(), row[0].clone()] for row in stored]
+        want.sort_by { a, b => engine.value.compare(a[0], b[0]).then(engine.value.compare(a[1], b[1])) }
+        let found = entries(index.tree, mut p)?
+        assert found.len() == want.len()
+        for i in 0..found.len() {
+            assert engine.record.decode(found[i].0)? == want[i]
+            assert found[i].1.is_empty()
+        }
+    }
+}
+
+test "schema survives reopen" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = new_catalog()?
+        create_customers(mut c, mut p)?
+        create_notes(mut c, mut p)?
+        p.commit()?
+        engine.disk.MemoryControl.crash()
+
+        let again = engine.pager.Pager.open("a.db", engine.pager.Options {})?
+        let loaded = Catalog.load(mut again)?
+        assert loaded.tables == c.tables
+        assert loaded.tables.len() == 2
+        let t = find_table(loaded, "customers")?
+        assert t.columns == [
+            Column { name: "id", kind: .Integer, primary_key: true }
+            Column { name: "name", kind: .Text, not_null: true }
+            Column { name: "score", kind: .Real }
+        ]
+        assert [index.name.clone() for index in t.indexes] == ["by_name", "by_score"]
+        assert [index.column for index in t.indexes] == [1, 2]
+        assert t.indexes[0].table == "customers"
+    }
+}
+
+test "a new database gets its catalog on page 2" {
+    provide { engine.disk.Disk.Memory } {
+        let p = engine.pager.Pager.open("a.db", engine.pager.Options {})?
+        assert Catalog.load(mut p)?.tables.is_empty()
+        assert !p.in_transaction()
+        assert p.page_count() == 2
+        engine.disk.MemoryControl.crash()
+        let again = engine.pager.Pager.open("a.db", engine.pager.Options {})?
+        assert again.page_count() == 2
+        assert Catalog.load(mut again)?.tables.is_empty()
+        assert again.page_count() == 2
+    }
+}
+
+test "a load that cannot create the catalog can be tried again" {
+    provide { engine.disk.Disk.Memory } {
+        // The commit writes page 2 and the header, then syncs.
+        for n in 1u64..=3 {
+            let p = engine.pager.Pager.open("a$n.db", engine.pager.Options {})?
+            engine.disk.MemoryControl.fail_after(n)
+            assert (try Catalog.load(mut p)) is .Err(.Tree(.Pager(.Disk(_))))
+            assert !p.in_transaction()
+            assert p.page_count() == 1
+            assert Catalog.load(mut p)?.tables.is_empty()
+            assert p.page_count() == 2
+        }
+    }
+}
+
+test "a damaged catalog is refused" {
+    provide { engine.disk.Disk.Memory } {
+        let blank = engine.pager.Pager.open("blank.db", engine.pager.Options {})?
+        blank.begin()?
+        let _ = blank.allocate()?
+        assert (try Catalog.load(mut blank)) is .Err(.Tree(.Pager(.Corrupt { .. })))
+
+        // Entries that are records but not a schema.
+        let bad_keys: Vec<Vec<engine.value.Value>> = [
+            [.Int(3)]
+            [.Text("t"), .Int(TABLE), .Int(0)]
+            [.Int(2), .Int(TABLE), .Int(0)]
+            [.Int(-1), .Int(TABLE), .Int(0)]
+            [.Int(std.i64.MAX), .Int(TABLE), .Int(0)]
+            [.Int(3), .Int(9), .Int(0)]
+            [.Int(3), .Int(COLUMN), .Int(0)]
+            [.Int(3), .Int(INDEX), .Int(4)]
+        ]
+        for key in bad_keys {
+            let (p, _) = new_catalog()?
+            SCHEMA.insert(mut p, encoded(key), encoded([.Text("x"), .Text("TEXT"), .Int(0), .Int(0)]))?
+            assert (try Catalog.load(mut p)) is .Err(.Tree(.Pager(.Corrupt { .. })))
+            p.rollback()?
+            p.close()?
+        }
+
+        // An index on a column the table does not have.
+        for column in [-1i64, 1] {
+            let (p, c) = new_catalog()?
+            create_notes(mut c, mut p)?
+            let root = c.tables[0].tree.root.n.to_i64()
+            SCHEMA.insert(mut p, encoded([.Int(root), .Int(INDEX), .Int(9)]), encoded([.Text("i"), .Int(column)]))?
+            assert (try Catalog.load(mut p)) is .Err(.Tree(.Pager(.Corrupt { .. })))
+            p.rollback()?
+            p.close()?
+        }
+    }
+}
+
+test "create_table rolled back leaves no table" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = new_catalog()?
+        create_customers(mut c, mut p)?
+        p.rollback()?
+        let c = Catalog.load(mut p)?
+        assert c.tables.is_empty()
+        p.begin()?
+        create_customers(mut c, mut p)?
+        assert c.insert_row(mut p, "customers", customer(.Null, "Ada", 1.0))? == 1
+        assert_indexed(c, mut p, "customers")?
+    }
+}
+
+test "create_table refuses a bad schema" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = new_catalog()?
+        let pages = p.page_count()
+        assert (try c.create_table(mut p, "t", [])) is .Err(.BadSchema(_))
+        assert (try c.create_table(mut p, "t", [Column { name: "a", kind: .Text, primary_key: true }])) is .Err(.BadSchema(_))
+        assert (try c.create_table(mut p, "t", [
+            Column { name: "a", kind: .Integer, primary_key: true }
+            Column { name: "b", kind: .Integer, primary_key: true }
+        ])) is .Err(.BadSchema(_))
+        assert (try c.create_table(mut p, "t", [Column { name: "a", kind: .Text }, Column { name: "A", kind: .Text }])) is .Err(.BadSchema(_))
+        assert c.tables.is_empty()
+        assert p.page_count() == pages
+    }
+}
+
+test "insert assigns row ids" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = new_catalog()?
+        create_customers(mut c, mut p)?
+        assert c.insert_row(mut p, "customers", customer(.Null, "Ada", 1.0))? == 1
+        assert c.insert_row(mut p, "customers", customer(.Null, "Bo", 2.0))? == 2
+        assert c.insert_row(mut p, "customers", customer(.Int(10), "Cam", 3.0))? == 10
+        assert c.insert_row(mut p, "customers", customer(.Null, "Dee", 4.0))? == 11
+        assert rows(c, mut p, "customers")?[3] == [.Int(11), .Int(11), .Text("Dee"), .Real(4.0)]
+    }
+}
+
+test "a table without a primary key has a hidden row id" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = new_catalog()?
+        create_notes(mut c, mut p)?
+        assert c.insert_row(mut p, "notes", [.Text("one")])? == 1
+        assert c.insert_row(mut p, "notes", [.Null])? == 2
+        c.update_row(mut p, "notes", 1, [.Text("uno")])?
+        assert c.tables[0].columns.len() == 1
+        assert rows(c, mut p, "notes")? == [[.Int(1), .Text("uno")], [.Int(2), .Null]]
+    }
+}
+
+test "explicit primary key is kept" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = new_catalog()?
+        create_customers(mut c, mut p)?
+        for id in [7i64, -3, std.i64.MIN, 0] {
+            assert c.insert_row(mut p, "customers", customer(.Int(id), "Ada", 1.0))? == id
+        }
+        assert [row[1].clone() for row in rows(c, mut p, "customers")?] == [.Int(std.i64.MIN), .Int(-3), .Int(0), .Int(7)]
+        assert_indexed(c, mut p, "customers")?
+    }
+}
+
+test "duplicate primary key fails DuplicateKey" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = new_catalog()?
+        create_customers(mut c, mut p)?
+        let _ = c.insert_row(mut p, "customers", customer(.Int(4), "Ada", 1.0))?
+        assert (try c.insert_row(mut p, "CUSTOMERS", customer(.Int(4), "Bo", 2.0))) is .Err(.DuplicateKey { row_id: 4, .. })
+        assert rows(c, mut p, "customers")? == [[.Int(4), .Int(4), .Text("Ada"), .Real(1.0)]]
+        assert_indexed(c, mut p, "customers")?
+    }
+}
+
+test "the last possible row id leaves none to assign" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = new_catalog()?
+        create_customers(mut c, mut p)?
+        let _ = c.insert_row(mut p, "customers", customer(.Int(std.i64.MAX), "Ada", 1.0))?
+        assert (try c.insert_row(mut p, "customers", customer(.Null, "Bo", 2.0))) is .Err(.NoRowIdLeft(_))
+        assert c.insert_row(mut p, "customers", customer(.Int(1), "Bo", 2.0))? == 1
+    }
+}
+
+test "NOT NULL is enforced" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = new_catalog()?
+        create_customers(mut c, mut p)?
+        assert (try c.insert_row(mut p, "customers", [.Null, .Null, .Null])) is .Err(.NotNull("name"))
+        assert rows(c, mut p, "customers")?.is_empty()
+        let id = c.insert_row(mut p, "customers", [.Null, .Text("Ada"), .Null])?
+        assert (try c.update_row(mut p, "customers", id, [.Int(id), .Null, .Null])) is .Err(.NotNull("name"))
+        assert rows(c, mut p, "customers")? == [[.Int(1), .Int(1), .Text("Ada"), .Null]]
+        assert_indexed(c, mut p, "customers")?
+    }
+}
+
+test "a NOT NULL primary key still takes Null for the next id" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = new_catalog()?
+        c.create_table(mut p, "t", [Column { name: "id", kind: .Integer, not_null: true, primary_key: true }])?
+        assert c.insert_row(mut p, "t", [.Null])? == 1
+    }
+}
+
+test "Text into INTEGER fails TypeMismatch" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = new_catalog()?
+        create_customers(mut c, mut p)?
+        // The type is checked before NOT NULL.
+        assert (try c.insert_row(mut p, "customers", [.Text("1"), .Null, .Null])) is .Err(.TypeMismatch { column: "id", want: .Integer })
+        assert (try c.insert_row(mut p, "customers", [.Null, .Text("Ada"), .Text("high")])) is .Err(.TypeMismatch { column: "score", want: .Real })
+        assert rows(c, mut p, "customers")?.is_empty()
+        assert_indexed(c, mut p, "customers")?
+    }
+}
+
+test "Int into REAL is stored as Real" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = new_catalog()?
+        create_customers(mut c, mut p)?
+        let _ = c.insert_row(mut p, "customers", [.Null, .Text("Ada"), .Int(3)])?
+        assert rows(c, mut p, "customers")? == [[.Int(1), .Int(1), .Text("Ada"), .Real(3.0)]]
+        c.update_row(mut p, "customers", 1, [.Int(1), .Text("Ada"), .Int(4)])?
+        assert rows(c, mut p, "customers")? == [[.Int(1), .Int(1), .Text("Ada"), .Real(4.0)]]
+        assert_indexed(c, mut p, "customers")?
+    }
+}
+
+test "a row of the wrong length is refused" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = new_catalog()?
+        create_customers(mut c, mut p)?
+        // The length is checked before the types.
+        assert (try c.insert_row(mut p, "customers", [.Text("1")])) is .Err(.ColumnCount { want: 3, got: 1, .. })
+        assert (try c.insert_row(mut p, "customers", [.Null, .Text("Ada"), .Null, .Null])) is .Err(.ColumnCount { want: 3, got: 4, .. })
+    }
+}
+
+test "update_row cannot change the primary key" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = new_catalog()?
+        create_customers(mut c, mut p)?
+        let _ = c.insert_row(mut p, "customers", customer(.Null, "Ada", 1.0))?
+        assert (try c.update_row(mut p, "customers", 1, customer(.Int(2), "Bo", 2.0))) is .Err(.PrimaryKeyChanged { row_id: 1, .. })
+        assert (try c.update_row(mut p, "customers", 1, customer(.Null, "Bo", 2.0))) is .Err(.PrimaryKeyChanged { row_id: 1, .. })
+        assert rows(c, mut p, "customers")? == [[.Int(1), .Int(1), .Text("Ada"), .Real(1.0)]]
+        assert_indexed(c, mut p, "customers")?
+    }
+}
+
+test "a missing row fails NoSuchRow" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = new_catalog()?
+        create_customers(mut c, mut p)?
+        let _ = c.insert_row(mut p, "customers", customer(.Null, "Ada", 1.0))?
+        assert (try c.update_row(mut p, "customers", 2, customer(.Int(2), "Bo", 2.0))) is .Err(.NoSuchRow { row_id: 2, .. })
+        assert (try c.delete_row(mut p, "customers", 2)) is .Err(.NoSuchRow { row_id: 2, .. })
+        c.delete_row(mut p, "customers", 1)?
+        assert (try c.delete_row(mut p, "customers", 1)) is .Err(.NoSuchRow { row_id: 1, .. })
+        assert rows(c, mut p, "customers")?.is_empty()
+        assert_indexed(c, mut p, "customers")?
+    }
+}
+
+test "index is backfilled on create and follows insert, update and delete" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = new_catalog()?
+        create_notes(mut c, mut p)?
+        // Few enough texts that many rows share one, and enough rows that both trees have several pages.
+        for i in 0u64..500 {
+            let _ = c.insert_row(mut p, "notes", [if i % 9 == 0 { .Null } else { .Text("note ${i * 7 % 40}") }])?
+        }
+        c.create_index(mut p, "by_body", "notes", "body")?
+        assert_indexed(c, mut p, "notes")?
+
+        for i in 0u64..50 { let _ = c.insert_row(mut p, "notes", [.Text("later ${i % 6}")])? }
+        let _ = c.insert_row(mut p, "notes", [.Null])?
+        assert_indexed(c, mut p, "notes")?
+
+        for id in 1i64..=551 {
+            if id % 3 == 0 { c.update_row(mut p, "notes", id, [if id % 2 == 0 { .Null } else { .Text("new ${id % 10}") }])? }
+        }
+        c.update_row(mut p, "notes", 1, [.Text("same")])?
+        c.update_row(mut p, "notes", 1, [.Text("same")])?
+        assert_indexed(c, mut p, "notes")?
+
+        for id in 1i64..=551 {
+            if id % 4 != 0 { c.delete_row(mut p, "notes", id)? }
+        }
+        assert rows(c, mut p, "notes")?.len() == 137
+        assert_indexed(c, mut p, "notes")?
+    }
+}
+
+test "Null sorts first in an index" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = new_catalog()?
+        create_notes(mut c, mut p)?
+        c.create_index(mut p, "by_body", "notes", "body")?
+        let _ = c.insert_row(mut p, "notes", [.Text("")])?
+        let _ = c.insert_row(mut p, "notes", [.Null])?
+        let _ = c.insert_row(mut p, "notes", [.Null])?
+        let keys = [engine.record.decode(entry.0)? for entry in entries(c.tables[0].indexes[0].tree, mut p)?]
+        assert keys == [[.Null, .Int(2)], [.Null, .Int(3)], [.Text(""), .Int(1)]]
+    }
+}
+
+test "a row too large for a page fails TooLarge" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = new_catalog()?
+        create_notes(mut c, mut p)?
+        c.create_index(mut p, "by_body", "notes", "body")?
+        let _ = c.insert_row(mut p, "notes", [.Text("kept")])?
+        p.commit()?
+
+        // An index entry is one byte longer than the row, so 995 fits the table and fails half-way.
+        for len in [995u64, 5000] {
+            p.begin()?
+            assert (try c.insert_row(mut p, "notes", [.Text("x".repeat(len))])) is .Err(.Tree(.TooLarge { .. }))
+            p.rollback()?
+            c = Catalog.load(mut p)?
+            p.begin()?
+            assert (try c.update_row(mut p, "notes", 1, [.Text("x".repeat(len))])) is .Err(.Tree(.TooLarge { .. }))
+            p.rollback()?
+            c = Catalog.load(mut p)?
+            assert rows(c, mut p, "notes")? == [[.Int(1), .Text("kept")]]
+            assert_indexed(c, mut p, "notes")?
+        }
+        p.begin()?
+        let _ = c.insert_row(mut p, "notes", [.Text("x".repeat(994))])?
+        assert_indexed(c, mut p, "notes")?
+    }
+}
+
+test "drop table frees its pages and its indexes" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = new_catalog()?
+        create_notes(mut c, mut p)?
+        let pages: Option<u32> = .None
+        // Every round takes the same pages, so it must reuse those the last one freed.
+        for _ in 0u64..3 {
+            create_customers(mut c, mut p)?
+            assert rows(c, mut p, "customers")?.is_empty()
+            for i in 0u64..300 { let _ = c.insert_row(mut p, "customers", customer(.Null, "name $i", i.to_f64()))? }
+            assert_indexed(c, mut p, "customers")?
+            assert p.page_count() == (pages ?? p.page_count())
+            pages = .Some(p.page_count())
+            c.drop_table(mut p, "customers")?
+            assert c.table("customers") is .None
+            assert (try c.drop_index(mut p, "by_name")) is .Err(.NoSuchIndex(_))
+            assert Catalog.load(mut p)?.tables == c.tables
+        }
+        assert [t.name.clone() for t in c.tables] == ["notes"]
+        assert (try c.drop_table(mut p, "customers")) is .Err(.NoSuchTable("customers"))
+    }
+}
+
+test "drop index leaves the table and its other index" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = new_catalog()?
+        create_customers(mut c, mut p)?
+        let _ = c.insert_row(mut p, "customers", customer(.Null, "Ada", 1.0))?
+        let pages = p.page_count()
+        c.drop_index(mut p, "by_name")?
+        assert [index.name.clone() for index in c.tables[0].indexes] == ["by_score"]
+        assert Catalog.load(mut p)?.tables == c.tables
+        let _ = c.insert_row(mut p, "customers", customer(.Null, "Bo", 0.5))?
+        assert_indexed(c, mut p, "customers")?
+        c.create_index(mut p, "by_name", "customers", "name")?
+        assert_indexed(c, mut p, "customers")?
+        assert p.page_count() == pages
+    }
+}
+
+test "names are case-insensitive" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = new_catalog()?
+        create_customers(mut c, mut p)?
+        let t = find_table(c, "CUSTOMERS")?
+        assert t.name == "customers"
+        assert t.column("Name") == .Some(1)
+        assert t.column("nam") is .None
+        assert (try c.create_table(mut p, "Customers", [Column { name: "a", kind: .Text }])) is .Err(.TableExists("Customers"))
+        assert (try c.create_index(mut p, "BY_NAME", "customers", "score")) is .Err(.IndexExists("BY_NAME"))
+        assert c.insert_row(mut p, "Customers", customer(.Null, "Ada", 1.0))? == 1
+        c.create_index(mut p, "By_Id", "cusTomers", "ID")?
+        assert c.tables[0].indexes[2].table == "customers"
+        assert_indexed(c, mut p, "customers")?
+        c.drop_index(mut p, "by_id")?
+        // Only ASCII letters fold.
+        c.create_table(mut p, "é", [Column { name: "a", kind: .Text }])?
+        c.create_table(mut p, "É", [Column { name: "a", kind: .Text }])?
+        c.drop_table(mut p, "cUSTOMERS")?
+        assert c.tables.len() == 2
+    }
+}
+
+test "tables and indexes share their names" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = new_catalog()?
+        create_customers(mut c, mut p)?
+        assert (try c.create_table(mut p, "By_Name", [Column { name: "a", kind: .Text }])) is .Err(.IndexExists("By_Name"))
+        assert (try c.create_index(mut p, "Customers", "customers", "name")) is .Err(.TableExists("Customers"))
+    }
+}
+
+test "an unknown name is refused" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = new_catalog()?
+        create_notes(mut c, mut p)?
+        assert (try c.create_index(mut p, "i", "nope", "body")) is .Err(.NoSuchTable("nope"))
+        assert (try c.create_index(mut p, "i", "notes", "nope")) is .Err(.NoSuchColumn("nope"))
+        assert (try c.insert_row(mut p, "nope", [])) is .Err(.NoSuchTable("nope"))
+        assert (try c.update_row(mut p, "nope", 1, [])) is .Err(.NoSuchTable("nope"))
+        assert (try c.delete_row(mut p, "nope", 1)) is .Err(.NoSuchTable("nope"))
+        assert c.tables[0].indexes.is_empty()
+    }
+}
+
+test "a change outside a transaction is refused" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = new_catalog()?
+        create_notes(mut c, mut p)?
+        p.commit()?
+        assert (try create_customers(mut c, mut p)) is .Err(.Tree(.Pager(.NoTransaction)))
+        assert (try c.insert_row(mut p, "notes", [.Null])) is .Err(.Tree(.Pager(.NoTransaction)))
+        assert Catalog.load(mut p)?.tables == c.tables
+    }
+}

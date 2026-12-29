@@ -58,7 +58,7 @@ pub enum KeyKind {
 }
 
 /// A tree, known by the page its root is on. That never changes, so it can be stored.
-@derive(Copy)
+@derive(Copy, Eq, Show)
 pub struct Tree { pub root: engine.pager.PageId, pub kind: KeyKind }
 
 /// Why a tree call failed.
