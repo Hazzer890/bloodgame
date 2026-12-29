@@ -1,0 +1,134 @@
+namespace engine.plan
+
+priv fn tree(page: u32, kind: engine.btree.KeyKind) -> engine.btree.Tree { engine.btree.Tree { root: engine.pager.PageId { n: page }, kind } }
+
+/// `customers` and `orders` with indexes on `orders.customer` and `orders.total`, and `notes`, which
+/// has no primary key.
+priv fn shop() -> engine.catalog.Catalog {
+    engine.catalog.Catalog { tables: [
+        engine.catalog.Table {
+            name: "customers"
+            columns: [
+                engine.catalog.Column { name: "id", kind: .Integer, primary_key: true }
+                engine.catalog.Column { name: "name", kind: .Text }
+            ]
+            tree: tree(3, .RowId)
+            indexes: []
+        }
+        engine.catalog.Table {
+            name: "orders"
+            columns: [
+                engine.catalog.Column { name: "id", kind: .Integer, primary_key: true }
+                engine.catalog.Column { name: "customer", kind: .Integer }
+                engine.catalog.Column { name: "total", kind: .Real }
+            ]
+            tree: tree(4, .RowId)
+            indexes: [
+                engine.catalog.Index { name: "orders_customer", table: "orders", column: 1, tree: tree(5, .Record) }
+                engine.catalog.Index { name: "orders_total", table: "orders", column: 2, tree: tree(6, .Record) }
+            ]
+        }
+        engine.catalog.Table {
+            name: "notes"
+            columns: [engine.catalog.Column { name: "body", kind: .Text }]
+            tree: tree(7, .RowId)
+            indexes: []
+        }
+    ] }
+}
+
+/// The plan of `SELECT sql`, which must parse, with `|` between its lines.
+priv fn explained(sql: str) -> str fails { engine.exec.ExecError } {
+    let script = engine.parser.parse("SELECT $sql") ?? []
+    assert script.len() == 1
+    match script[0] {
+        .Select(s) => std.text.join(explain(shop(), s)?, "|")
+        _ => "not a SELECT"
+    }
+}
+
+priv fn assert_plans(cases: [(str, str)]) needs { std.test.Asserts } fails { engine.exec.ExecError } {
+    for (sql, want) in cases { std.test.assert_eq(sql, explained(sql)?, want) }
+}
+
+test "a constant term searches an index or the primary key" {
+    assert_plans([
+        ("* FROM orders", "SCAN orders")
+        ("* FROM orders WHERE customer = 3", "SEARCH orders USING INDEX orders_customer (customer = ?)")
+        ("* FROM Orders WHERE CUSTOMER < 3", "SEARCH orders USING INDEX orders_customer (customer < ?)")
+        ("* FROM orders WHERE total <= 3", "SEARCH orders USING INDEX orders_total (total <= ?)")
+        ("* FROM orders WHERE total > 3", "SEARCH orders USING INDEX orders_total (total > ?)")
+        ("* FROM orders WHERE total >= 1 + 2", "SEARCH orders USING INDEX orders_total (total >= ?)")
+        ("* FROM orders WHERE 3 < total", "SEARCH orders USING INDEX orders_total (total > ?)")
+        ("* FROM orders WHERE 3 >= total", "SEARCH orders USING INDEX orders_total (total <= ?)")
+        ("* FROM orders WHERE id = 3", "SEARCH orders USING PRIMARY KEY (= ?)")
+        ("* FROM orders WHERE 3 <= id", "SEARCH orders USING PRIMARY KEY (>= ?)")
+        ("* FROM orders o WHERE o.customer = NULL", "SEARCH orders USING INDEX orders_customer (customer = ?)")
+    ])?
+}
+
+test "other terms scan and filter" {
+    assert_plans([
+        ("* FROM customers WHERE name = 'Ada'", "SCAN customers|FILTER")
+        ("* FROM orders WHERE customer <> 3", "SCAN orders|FILTER")
+        ("* FROM orders WHERE customer = 3 OR id = 1", "SCAN orders|FILTER")
+        ("* FROM orders WHERE customer = id", "SCAN orders|FILTER")
+        ("* FROM orders WHERE customer + 1 = 3", "SCAN orders|FILTER")
+        ("* FROM orders WHERE NOT customer = 3", "SCAN orders|FILTER")
+        ("* FROM orders WHERE customer IS NULL", "SCAN orders|FILTER")
+        ("* FROM orders WHERE 1", "SCAN orders|FILTER")
+    ])?
+}
+
+test "the best term is searched and the rest are filtered" {
+    assert_plans([
+        ("* FROM orders WHERE total > 5 AND customer = 3", "SEARCH orders USING INDEX orders_customer (customer = ?)|FILTER")
+        ("* FROM orders WHERE customer = 3 AND id = 1", "SEARCH orders USING PRIMARY KEY (= ?)|FILTER")
+        ("* FROM orders WHERE id > 1 AND customer = 3", "SEARCH orders USING INDEX orders_customer (customer = ?)|FILTER")
+        ("* FROM orders WHERE total > 5 AND id > 1", "SEARCH orders USING PRIMARY KEY (> ?)|FILTER")
+        ("* FROM orders WHERE total > 5 AND customer > 1", "SEARCH orders USING INDEX orders_total (total > ?)|FILTER")
+        ("* FROM orders WHERE id <> 4 AND (total = 1 AND total <> 2)", "SEARCH orders USING INDEX orders_total (total = ?)|FILTER")
+    ])?
+}
+
+test "joins search the inner table when they can" {
+    assert_plans([
+        ("* FROM customers c JOIN orders o ON o.customer = c.id", "SCAN customers|  SEARCH orders USING INDEX orders_customer (customer = ?)")
+        ("* FROM orders o JOIN customers c ON o.customer = c.id", "SCAN orders|  SEARCH customers USING PRIMARY KEY (= ?)")
+        ("* FROM customers c JOIN orders o ON o.total > 1 AND o.customer = c.id + 1", "SCAN customers|  SEARCH orders USING INDEX orders_customer (customer = ?)")
+        ("* FROM customers c JOIN orders o ON o.customer < c.id", "SCAN customers|  SCAN orders")
+        ("* FROM customers c JOIN orders o ON o.customer = o.id", "SCAN customers|  SCAN orders")
+        ("* FROM customers c JOIN orders o ON o.customer = c.id OR 1", "SCAN customers|  SCAN orders")
+        ("* FROM customers JOIN notes ON body = name", "SCAN customers|  SCAN notes")
+        (
+            "* FROM customers a JOIN orders o ON o.customer = a.id JOIN customers b ON b.id = o.customer WHERE a.id = 1 AND b.name = 'x'",
+            "SEARCH customers USING PRIMARY KEY (= ?)|  SEARCH orders USING INDEX orders_customer (customer = ?)|    SEARCH customers USING PRIMARY KEY (= ?)|FILTER"
+        )
+        // Only the first table is searched by a `WHERE` term.
+        ("* FROM customers c JOIN orders o ON 1 WHERE o.customer = 1", "SCAN customers|  SCAN orders|FILTER")
+    ])?
+}
+
+test "later steps follow in the order they run" {
+    assert_plans([
+        ("COUNT(*) FROM orders", "SCAN orders|GROUP")
+        ("customer FROM orders GROUP BY customer", "SCAN orders|GROUP")
+        ("customer FROM orders ORDER BY total", "SCAN orders|SORT")
+        ("* FROM orders LIMIT 1", "SCAN orders|LIMIT")
+        ("* FROM orders LIMIT -1 OFFSET 2", "SCAN orders|LIMIT")
+        ("* FROM orders LIMIT -1", "SCAN orders")
+        (
+            "customer, SUM(total) s FROM orders WHERE total + 0 > 1 GROUP BY customer ORDER BY s DESC LIMIT 2",
+            "SCAN orders|FILTER|GROUP|SORT|LIMIT"
+        )
+        ("1", "")
+        ("1 WHERE 0", "FILTER")
+    ])?
+}
+
+test "a plan is refused as its query would be" {
+    assert (try explained("nope FROM orders")) is .Err(engine.exec.ExecError.NoSuchColumn("nope"))
+    assert (try explained("* FROM nope")) is .Err(engine.exec.ExecError.Schema(.NoSuchTable("nope")))
+    assert (try explained("* FROM orders WHERE COUNT(*) > 1")) is .Err(engine.exec.ExecError.Misuse(_))
+    assert (try explained("* FROM orders LIMIT 'a'")) is .Err(engine.exec.ExecError.Misuse(_))
+}

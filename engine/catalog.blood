@@ -208,7 +208,8 @@ pub fn Catalog.delete_row(c: Catalog, mut p: engine.pager.Pager, table: str, row
     c.require_table(table)?.remove_row(mut p, row_id)?
 }
 
-priv fn Catalog.require_table(c: Catalog, name: str) -> view Table fails { SchemaError } {
+/// [[Catalog.table]], or `NoSuchTable`.
+pub fn Catalog.require_table(c: Catalog, name: str) -> view Table fails { SchemaError } {
     c.table(name) ?? fail .NoSuchTable(name.clone())
 }
 
@@ -226,7 +227,7 @@ priv fn Table.find_index(t: Table, name: str) -> Option<u64> {
 }
 
 /// The position of the primary key column.
-priv fn Table.primary_key(t: Table) -> Option<u64> { t.columns.find_index { column => column.primary_key } }
+pub fn Table.primary_key(t: Table) -> Option<u64> { t.columns.find_index { column => column.primary_key } }
 
 /// Checks `row` against the columns, and converts each value to its column's type.
 priv fn Table.fit(t: Table, move row: Vec<engine.value.Value>) -> Vec<engine.value.Value> fails { SchemaError } {
@@ -254,7 +255,7 @@ priv fn Table.next_row_id(t: Table, mut p: engine.pager.Pager) -> i64 needs { en
 }
 
 /// Reads a stored row, which must have a value for every column.
-priv fn Table.decode_row(t: Table, data: [u8]) -> Vec<engine.value.Value> fails { engine.btree.TreeError } {
+pub fn Table.decode_row(t: Table, data: [u8]) -> Vec<engine.value.Value> fails { engine.btree.TreeError } {
     let row = engine.record.decode(data) catch { e => fail corrupt(t.tree, e.what) }
     if row.len() != t.columns.len() { fail corrupt(t.tree, "row does not match its table") }
     row

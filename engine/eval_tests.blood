@@ -1,0 +1,190 @@
+namespace engine.eval
+
+/// The one item of `SELECT sql`, which must parse.
+priv fn parsed(sql: str) -> engine.ast.Expr {
+    let script = engine.parser.parse("SELECT $sql") ?? []
+    assert script.len() == 1
+    if script[0] is .Select(s) && s.items[0] is .Expr { e, .. } { e.clone() } else { .Literal(.Null) }
+}
+
+/// What the expression `sql` gives without a row.
+priv fn value(sql: str) -> engine.value.Value fails { engine.exec.ExecError } {
+    let scope = Scope {}
+    scope.bind(parsed(sql))?.eval([])?
+}
+
+/// Checks that each expression on the left gives what the one on the right does.
+priv fn assert_values(cases: [(str, engine.value.Value)]) needs { std.test.Asserts } fails { engine.exec.ExecError } {
+    for (sql, want) in cases { std.test.assert_eq(sql, value(sql)?, want) }
+}
+
+test "numbers add, subtract, multiply and divide" {
+    assert_values([
+        ("1 + 2 * 3", .Int(7))
+        ("7 / 2", .Int(3))
+        ("-7 / 2", .Int(-3))
+        ("7 / -2", .Int(-3))
+        ("7 / 2.0", .Real(3.5))
+        ("7.0 / 2", .Real(3.5))
+        ("1 + 0.5", .Real(1.5))
+        ("2 - 0.5", .Real(1.5))
+        ("2 * 1.5", .Real(3.0))
+        ("-(2 + 3)", .Int(-5))
+        ("-(1.5)", .Real(-1.5))
+        ("1 + NULL", .Null)
+        ("-(NULL)", .Null)
+        ("NULL * 2.5", .Null)
+    ])?
+}
+
+test "arithmetic edges" {
+    assert_values([
+        ("-9223372036854775808", .Int(std.i64.MIN))
+        ("9223372036854775807 + 0", .Int(std.i64.MAX))
+        ("1 / 0", .Null)
+        ("1 / 0.0", .Null)
+        ("1.5 / 0", .Null)
+        ("0 / 0", .Null)
+        ("-9223372036854775808 / 0", .Null)
+        ("9223372036854775807 + 1.0", .Real(9223372036854775808.0))
+        ("1e308 * 10", .Real(std.f64.INFINITY))
+        // Infinity minus itself and infinity times zero are not numbers.
+        ("1e308 * 10 - 1e308 * 10", .Null)
+        ("1e308 * 10 * 0", .Null)
+    ])?
+    for sql in [
+        "9223372036854775807 + 1"
+        "-9223372036854775808 - 1"
+        "9223372036854775807 * 2"
+        "-(-9223372036854775808)"
+        "-9223372036854775808 / -1"
+    ] { assert (try value(sql)) is .Err(engine.exec.ExecError.Overflow) }
+}
+
+test "text takes no part in arithmetic or logic" {
+    for sql in ["'1' + 1", "1 - '1'", "'a' * 2.0", "-('1')", "'a' AND 1", "0 OR 'a'", "NOT 'a'", "1 LIKE '1'", "'1' LIKE 1"] {
+        assert (try value(sql)) is .Err(engine.exec.ExecError.Misuse(_))
+    }
+}
+
+test "comparison" {
+    assert_values([
+        ("1 = 1.0", .Int(1))
+        ("1 < 1.5", .Int(1))
+        ("9007199254740993 = 9007199254740992.0", .Int(0))
+        ("2 <> 2", .Int(0))
+        ("2 <= 2", .Int(1))
+        ("2 >= 3", .Int(0))
+        ("3 > 2", .Int(1))
+        ("'a' = 'A'", .Int(0))
+        ("'B' < 'a'", .Int(1))
+        ("9 < '1'", .Int(1))
+        ("NULL = NULL", .Null)
+        ("NULL <> 1", .Null)
+        ("'a' > NULL", .Null)
+        ("NULL IS NULL", .Int(1))
+        ("0 IS NULL", .Int(0))
+        ("0 IS NOT NULL", .Int(1))
+        ("NULL IS NOT NULL", .Int(0))
+    ])?
+}
+
+test "three-valued logic" {
+    assert_values([
+        ("1 AND 1", .Int(1)), ("1 AND 0", .Int(0)), ("1 AND NULL", .Null)
+        ("0 AND 1", .Int(0)), ("0 AND 0", .Int(0)), ("0 AND NULL", .Int(0))
+        ("NULL AND 1", .Null), ("NULL AND 0", .Int(0)), ("NULL AND NULL", .Null)
+        ("1 OR 1", .Int(1)), ("1 OR 0", .Int(1)), ("1 OR NULL", .Int(1))
+        ("0 OR 1", .Int(1)), ("0 OR 0", .Int(0)), ("0 OR NULL", .Null)
+        ("NULL OR 1", .Int(1)), ("NULL OR 0", .Null), ("NULL OR NULL", .Null)
+        ("NOT 1", .Int(0)), ("NOT 0", .Int(1)), ("NOT NULL", .Null)
+        // Any number but zero is true.
+        ("-2 AND 0.5", .Int(1)), ("NOT 0.0", .Int(1))
+    ])?
+}
+
+test "AND and OR stop at the side that decides" {
+    assert_values([
+        ("0 AND 9223372036854775807 + 1", .Int(0))
+        ("1 OR 9223372036854775807 + 1", .Int(1))
+    ])?
+    assert (try value("NULL AND 9223372036854775807 + 1")) is .Err(engine.exec.ExecError.Overflow)
+}
+
+test "like matches % and _" {
+    let matching = [
+        ("abc", "abc"), ("abc", "ABC"), ("ABC", "a_c"), ("abc", "%"), ("", "%"), ("", ""), ("abc", "a%"), ("abc", "%C")
+        ("abc", "%b%"), ("abc", "abc%%"), ("aab", "%ab"), ("mississippi", "%iss%ip%"), ("héllo", "h_llo"), ("é", "_"), ("é", "é")
+        ("a%c", "a%c"), ("日本語", "__語"), ("日本語", "%本%")
+    ]
+    for (text, pattern) in matching { assert like(text, pattern) }
+    let different = [
+        ("abc", "ab"), ("abc", "abcd"), ("abc", ""), ("", "_"), ("abc", "%b"), ("abc", "_"), ("é", "É"), ("é", "__"), ("abc", "%_%_%_%_%")
+        ("日本語", "%___語")
+    ]
+    for (text, pattern) in different { assert !like(text, pattern) }
+    assert_values([
+        ("'abc' LIKE 'A%'", .Int(1))
+        ("'abc' NOT LIKE 'A%'", .Int(0))
+        ("NULL LIKE '%'", .Null)
+        ("'a' LIKE NULL", .Null)
+        ("NULL LIKE 1", .Null)
+    ])?
+}
+
+test "a pattern with many wildcards ends quickly" {
+    assert !like(std.text.repeat("a", 5000), "${std.text.repeat("%a", 500)}%b")
+}
+
+test "columns are found by name" {
+    let scope = Scope { columns: [
+        ScopeColumn { table: "c", name: "id" }
+        ScopeColumn { table: "o", name: "Id" }
+        ScopeColumn { table: "o", name: "total" }
+    ] }
+    for (sql, slot) in [("c.id", 0u64), ("O.ID", 1), ("total", 2), ("o.Total", 2)] {
+        assert scope.bind(parsed(sql))? == .Slot(slot)
+    }
+    for (sql, name) in [("nope", "nope"), ("c.total", "c.total"), ("x.id", "x.id")] {
+        let .Err(engine.exec.ExecError.NoSuchColumn(got)) = try scope.bind(parsed(sql)) else { fail std.NotFound {} }
+        assert got == name
+    }
+    assert (try scope.bind(parsed("id + 1"))) is .Err(engine.exec.ExecError.AmbiguousColumn("id"))
+    assert scope.bind(parsed("c.id + total"))?.eval([.Int(2), .Null, .Int(5)])? == .Int(7)
+}
+
+test "aggregates are collected where they are allowed" {
+    let scope = Scope { columns: [ScopeColumn { table: "t", name: "a" }] }
+    assert (try scope.bind(parsed("SUM(a)"))) is .Err(engine.exec.ExecError.Misuse(_))
+    scope.aggregates = .Some([])
+    assert scope.bind(parsed("SUM(a) + COUNT(*)"))? == .Binary { op: .Add, l: Box.new(.Slot(1)), r: Box.new(.Slot(2)) }
+    assert scope.aggregates == .Some([Aggregate { f: .Sum, arg: .Some(.Slot(0)) }, Aggregate { f: .Count, arg: .None }])
+    assert (try scope.bind(parsed("SUM(1 + MAX(a))"))) is .Err(engine.exec.ExecError.Misuse(_))
+}
+
+test "to_sql writes an expression as it could have been typed" {
+    for sql in [
+        "a", "t.a", "a + 1", "COUNT(*)", "SUM(a * 2)", "a + b * 2", "(a + b) * 2", "a - (b - c)", "a - b - c", "-a", "-(a + b)", "-(-a)"
+        "NOT a = 1 AND b", "NOT (a OR b)", "a = (NOT b)", "a IS NULL", "(a OR b) IS NOT NULL", "a = b < c", "(a = b) < c", "'it''s' LIKE b"
+        "1.5", "-2", "NULL", "a <> b OR a >= b OR a <= b OR a > b", "a / b"
+    ] { assert to_sql(parsed(sql)) == sql }
+    assert to_sql(parsed("( (a)+1 )")) == "a + 1"
+    assert to_sql(parsed("count( * )")) == "COUNT(*)"
+    assert to_sql(parsed("a not like b")) == "NOT a LIKE b"
+}
+
+test "the deepest expressions can be evaluated" {
+    // What the parser allows at most: 1000 operators with a left side, 200 levels of nesting.
+    let chain = std.text.repeat(" + 1", 1000)
+    assert value("1$chain")? == .Int(1001)
+    assert value("0${std.text.repeat(" OR 0", 1000)}")? == .Int(0)
+    assert value("1${std.text.repeat(" AND 1", 1000)}")? == .Int(1)
+    assert value("NULL${std.text.repeat(" IS NULL", 999)}")? == .Int(0)
+    // `NOT LIKE` is two nodes for one operator.
+    assert value("NULL${std.text.repeat(" NOT LIKE 'a'", 1000)}")? == .Null
+    assert value("${std.text.repeat("NOT ", 199)}0")? == .Int(1)
+    assert value("${std.text.repeat("- ", 198)}(1)")? == .Int(1)
+    assert value("${std.text.repeat("1 + (", 199)}1${std.text.repeat(")", 199)}")? == .Int(200)
+    assert value("${std.text.repeat("NOT 1 = (", 99)}NULL${std.text.repeat(" NOT LIKE 'a'", 900)}${std.text.repeat(")", 99)}")? == .Null
+    assert to_sql(parsed("1$chain")) == "1$chain"
+}

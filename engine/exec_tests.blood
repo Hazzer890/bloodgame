@@ -1,0 +1,454 @@
+namespace engine.exec
+
+priv const CUSTOMERS: str = "(1, 'Ada', 'London', 9.5), (2, 'Bo', NULL, NULL), (3, 'Cam', 'Perth', 7), (4, 'Dee', 'Perth', 8), (5, 'Éa', 'london', 7)"
+
+/// Row 4 has no customer, and row 8 one that does not exist.
+priv const ORDERS: str = """
+    (1, 1, 'tea', 2, 3.5), (2, 1, 'pot', 1, 20), (3, 3, 'tea', 5, 3.5), (4, NULL, 'cup', 4, 2.25), (5, 4, 'tea', NULL, 3.5),
+    (6, 3, 'Tea tin', 1, 8), (7, 4, 'cup', 6, 2.25), (8, 9, 'cup', 1, 2.25), (9, 1, 'cup', 2, NULL), (10, 3, 'pot', 1, 20),
+    (11, 4, 'jug', 3, 12), (12, 1, 'jug', 2, 12), (13, 3, 'cup', 8, 2.25), (14, 4, 'tea', 1, 3.5), (15, 1, 'tea', 10, 3.5)
+    """
+
+/// Adds the rows in `values`, written as SQL, to a table.
+priv fn insert(c: engine.catalog.Catalog, mut p: engine.pager.Pager, table: str, values: str) needs { engine.disk.Disk } fails { ExecError } {
+    if statement("INSERT INTO $table VALUES $values") is .Insert { rows, .. } {
+        for row in rows {
+            let scope = engine.eval.Scope {}
+            let stored = [scope.bind(e)?.eval([])? for e in row]
+            let _ = c.insert_row(mut p, table, move stored) catch { e => fail ExecError.Schema(e) }
+        }
+    }
+}
+
+/// A new database holding `customers` and `orders`, with no indexes, in an open transaction.
+priv fn open_shop() -> (engine.pager.Pager, engine.catalog.Catalog) needs { engine.disk.Disk } fails { engine.pager.PagerError, engine.catalog.SchemaError, ExecError } {
+    let p = engine.pager.Pager.open("a.db", engine.pager.Options {})?
+    let c = engine.catalog.Catalog.load(mut p)?
+    p.begin()?
+    c.create_table(mut p, "customers", [
+        engine.catalog.Column { name: "id", kind: .Integer, primary_key: true }
+        engine.catalog.Column { name: "name", kind: .Text, not_null: true }
+        engine.catalog.Column { name: "city", kind: .Text }
+        engine.catalog.Column { name: "score", kind: .Real }
+    ])?
+    c.create_table(mut p, "orders", [
+        engine.catalog.Column { name: "id", kind: .Integer, primary_key: true }
+        engine.catalog.Column { name: "customer", kind: .Integer }
+        engine.catalog.Column { name: "item", kind: .Text }
+        engine.catalog.Column { name: "quantity", kind: .Integer }
+        engine.catalog.Column { name: "price", kind: .Real }
+    ])?
+    insert(c, mut p, "customers", CUSTOMERS)?
+    insert(c, mut p, "orders", ORDERS)?
+    (move p, move c)
+}
+
+/// The one statement of `sql`, which must parse.
+priv fn statement(sql: str) -> engine.ast.Statement {
+    let script = engine.parser.parse(sql) ?? []
+    assert script.len() == 1
+    script[0].clone()
+}
+
+/// `SELECT sql`.
+priv fn parsed(sql: str) -> engine.ast.Select {
+    if statement("SELECT $sql") is .Select(s) { s.clone() } else { engine.ast.Select { items: [] } }
+}
+
+priv fn run(c: engine.catalog.Catalog, mut p: engine.pager.Pager, sql: str) -> Rows needs { engine.disk.Disk } fails { ExecError } {
+    select(c, mut p, parsed(sql))?
+}
+
+priv fn show(v: engine.value.Value) -> str {
+    match v {
+        .Null => "NULL"
+        .Int(i) => "$i"
+        .Real(r) => "$r"
+        .Text(s) => s.clone()
+    }
+}
+
+/// The rows of `SELECT sql`, as `1|a / 2|b`.
+priv fn rows(c: engine.catalog.Catalog, mut p: engine.pager.Pager, sql: str) -> str needs { engine.disk.Disk } fails { ExecError } {
+    let lines = [std.text.join([show(v) for v in row], "|") for row in run(c, mut p, sql)?.rows]
+    std.text.join(lines, " / ")
+}
+
+priv fn assert_rows(c: engine.catalog.Catalog, mut p: engine.pager.Pager, cases: [(str, str)]) needs { engine.disk.Disk, std.test.Asserts } fails { ExecError } {
+    for (sql, want) in cases { std.test.assert_eq(sql, rows(c, mut p, sql)?, want) }
+}
+
+/// The first line of the plan of `SELECT sql`.
+priv fn first_step(c: engine.catalog.Catalog, sql: str) -> str fails { ExecError } {
+    engine.plan.explain(c, parsed(sql))?[0].clone()
+}
+
+test "select star" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = open_shop()?
+        let found = run(c, mut p, "* FROM customers")?
+        assert found.columns == ["id", "name", "city", "score"]
+        assert found.rows.len() == 5
+        assert found.rows[0] == [.Int(1), .Text("Ada"), .Text("London"), .Real(9.5)]
+        assert found.rows[1] == [.Int(2), .Text("Bo"), .Null, .Null]
+        assert run(c, mut p, "*, name FROM customers")?.columns == ["id", "name", "city", "score", "name"]
+    }
+}
+
+test "projection and alias" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = open_shop()?
+        let found = run(c, mut p, "NAME, c.Id, id AS n, id * 2 + 1, -(score) FROM customers c WHERE id = 3")?
+        assert found.columns == ["name", "id", "n", "id * 2 + 1", "-score"]
+        assert found.rows == [[.Text("Cam"), .Int(3), .Int(3), .Int(7), .Real(-7.0)]]
+        assert run(c, mut p, "COUNT(*), sum( quantity ) FROM orders")?.columns == ["COUNT(*)", "SUM(quantity)"]
+    }
+}
+
+test "a select without a table has one row" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = open_shop()?
+        assert_rows(c, mut p, [
+            ("1 + 1, 'a'", "2|a")
+            ("1 WHERE 1", "1")
+            ("1 WHERE NULL", "")
+            ("COUNT(*)", "1")
+            ("COUNT(*) WHERE 0", "0")
+            ("1 LIMIT 0", "")
+        ])?
+        assert (try run(c, mut p, "id")) is .Err(ExecError.NoSuchColumn("id"))
+        assert (try run(c, mut p, "*")) is .Err(ExecError.Misuse(_))
+    }
+}
+
+test "where with three-valued logic" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = open_shop()?
+        assert_rows(c, mut p, [
+            ("id FROM customers WHERE score > 7", "1 / 4")
+            ("id FROM customers WHERE NOT score > 7", "3 / 5")
+            ("id FROM customers WHERE score = NULL", "")
+            ("id FROM customers WHERE score IS NULL", "2")
+            ("id FROM customers WHERE score IS NOT NULL", "1 / 3 / 4 / 5")
+            ("id FROM customers WHERE score > 7 OR id = 2", "1 / 2 / 4")
+            ("id FROM customers WHERE score > 7 AND id > 1", "4")
+            ("id FROM customers WHERE city = 'Perth'", "3 / 4")
+            ("id FROM customers WHERE score - 7", "1 / 4")
+        ])?
+    }
+}
+
+test "like" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = open_shop()?
+        assert_rows(c, mut p, [
+            ("id FROM customers WHERE city LIKE 'LON%'", "1 / 5")
+            ("id FROM customers WHERE city NOT LIKE 'LON%'", "3 / 4")
+            ("id FROM customers WHERE name LIKE '_a'", "5")
+            ("id FROM orders WHERE item LIKE 'tea_%'", "6")
+        ])?
+    }
+}
+
+test "inner join" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = open_shop()?
+        let cases = [
+            (
+                "c.name, o.id FROM customers c JOIN orders o ON o.customer = c.id WHERE o.quantity > 1",
+                "Ada|1 / Ada|9 / Ada|12 / Ada|15 / Cam|3 / Cam|13 / Dee|7 / Dee|11"
+            )
+            ("c.name, o.id FROM customers c JOIN orders o ON c.id = o.customer AND o.price > 10", "Ada|2 / Ada|12 / Cam|10 / Dee|11")
+            ("o.id, name FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id < 6", "1|Ada / 2|Ada / 3|Cam / 5|Dee")
+            // The key of the search may be any expression over the earlier tables, of either number type.
+            ("c.id, o.id FROM customers c JOIN orders o ON o.customer = c.score + 2 WHERE o.id < 20", "3|8 / 5|8")
+            // A table joined to itself.
+            ("a.id, b.id FROM customers a JOIN customers b ON b.score = a.score AND a.id <> b.id", "3|5 / 5|3")
+            ("a.id, b.id FROM orders a JOIN orders b ON b.customer = a.customer AND b.id > a.id WHERE a.item = 'jug'", "11|14 / 12|15")
+            // Three tables.
+            (
+                "a.name, o.id, b.name FROM customers a JOIN orders o ON o.customer = a.id JOIN customers b ON b.id = o.quantity WHERE o.price < 4",
+                "Ada|1|Bo / Cam|3|Éa / Dee|14|Ada"
+            )
+            ("COUNT(*) FROM customers JOIN orders ON 1", "75")
+            ("COUNT(*) FROM customers c JOIN orders o ON o.customer = c.id AND NULL", "0")
+        ]
+        assert_rows(c, mut p, cases)?
+        assert run(c, mut p, "* FROM customers c JOIN orders o ON o.customer = c.id")?.columns == [
+            "id", "name", "city", "score", "id", "customer", "item", "quantity", "price"
+        ]
+        let join = "c.id FROM customers c JOIN orders o ON o.customer = c.id"
+        assert engine.plan.explain(c, parsed(join))?[1] == "  SCAN orders"
+        c.create_index(mut p, "orders_customer", "orders", "customer")?
+        assert engine.plan.explain(c, parsed(join))?[1] == "  SEARCH orders USING INDEX orders_customer (customer = ?)"
+        assert_rows(c, mut p, cases)?
+    }
+}
+
+test "group by with every aggregate" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = open_shop()?
+        let all = "customer, COUNT(*), COUNT(quantity), SUM(quantity), MIN(price), MAX(item), AVG(quantity)"
+        assert_rows(c, mut p, [
+            // Groups come in order of first appearance, and `NULL` is a group.
+            (
+                "$all FROM orders GROUP BY customer",
+                "1|5|5|17|3.5|tea|3.4 / 3|4|4|15|2.25|tea|3.75 / NULL|1|1|4|2.25|cup|4.0 / 4|4|3|10|2.25|tea|3.3333333333333335 / 9|1|1|1|2.25|cup|1.0"
+            )
+            ("SUM(price), AVG(price) FROM orders WHERE customer = 1", "39.0|9.75")
+            ("customer FROM orders GROUP BY customer ORDER BY COUNT(*) DESC, customer", "1 / 3 / 4 / NULL / 9")
+            ("customer, SUM(quantity) AS n FROM orders GROUP BY customer ORDER BY n LIMIT 2", "9|1 / NULL|4")
+            ("SUM(quantity) * 2 + COUNT(*) FROM orders", "109")
+            ("quantity / 4, COUNT(*) FROM orders WHERE quantity > 0 GROUP BY quantity / 4", "0|9 / 1|3 / 2|2")
+            ("(quantity / 4) + 1 FROM orders WHERE id < 4 GROUP BY quantity / 4", "1 / 2")
+            ("COUNT(*) FROM orders GROUP BY item, customer LIMIT 3", "2 / 1 / 1")
+            ("o.customer FROM orders o WHERE id < 3 GROUP BY CUSTOMER", "1")
+            ("c.city, COUNT(*) FROM customers c JOIN orders o ON o.customer = c.id GROUP BY city", "London|5 / Perth|8")
+            ("'all', 1 + 1, MAX(id) FROM orders", "all|2|15")
+        ])?
+    }
+}
+
+test "zero and minus zero are one group" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = open_shop()?
+        assert rows(c, mut p, "COUNT(*) FROM customers WHERE score = 7 OR score = 8 GROUP BY (score - score) * (7.5 - score)")? == "3"
+    }
+}
+
+test "aggregate over empty table" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = open_shop()?
+        c.create_table(mut p, "empty", [engine.catalog.Column { name: "a", kind: .Integer }])?
+        assert_rows(c, mut p, [
+            ("COUNT(*), COUNT(a), SUM(a), MIN(a), MAX(a), AVG(a) FROM empty", "0|0|NULL|NULL|NULL|NULL")
+            ("COUNT(*) + 1 FROM orders WHERE id > 100", "1")
+            ("a, COUNT(*) FROM empty GROUP BY a", "")
+            ("SUM(score), AVG(score), COUNT(score), MIN(score) FROM customers WHERE id = 2", "NULL|NULL|0|NULL")
+        ])?
+    }
+}
+
+test "order by, limit and offset" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = open_shop()?
+        assert_rows(c, mut p, [
+            // `NULL` comes first, and rows 3 and 5 keep their order in both directions.
+            ("id FROM customers ORDER BY score", "2 / 3 / 5 / 4 / 1")
+            ("id FROM customers ORDER BY score DESC", "1 / 4 / 3 / 5 / 2")
+            ("id FROM customers ORDER BY score, id DESC", "2 / 5 / 3 / 4 / 1")
+            ("id FROM customers ORDER BY city", "2 / 1 / 3 / 4 / 5")
+            ("-id AS x FROM customers ORDER BY x", "-5 / -4 / -3 / -2 / -1")
+            // An alias hides the column of the same name.
+            ("-id AS id FROM customers ORDER BY ID", "-5 / -4 / -3 / -2 / -1")
+            ("name FROM customers ORDER BY id * -1 LIMIT 1", "Éa")
+            ("id FROM customers LIMIT 2", "1 / 2")
+            ("id FROM customers LIMIT 2 OFFSET 1", "2 / 3")
+            ("id FROM customers ORDER BY id DESC LIMIT 2 OFFSET 1", "4 / 3")
+            ("id FROM customers LIMIT 10 OFFSET 4", "5")
+            ("id FROM customers LIMIT 10 OFFSET 5", "")
+            ("id FROM customers LIMIT 0", "")
+            ("id FROM customers LIMIT 1 + 1", "1 / 2")
+            ("id FROM customers LIMIT -1", "1 / 2 / 3 / 4 / 5")
+            ("id FROM customers LIMIT -1 OFFSET 3", "4 / 5")
+            ("id FROM customers LIMIT 9223372036854775807 OFFSET 9223372036854775807", "")
+        ])?
+        for clause in ["LIMIT 'a'", "LIMIT 1.0", "LIMIT NULL", "LIMIT 1 OFFSET -1", "LIMIT 1 OFFSET 0.5", "LIMIT COUNT(*)"] {
+            assert (try run(c, mut p, "id FROM customers $clause")) is .Err(ExecError.Misuse(_))
+        }
+        assert (try run(c, mut p, "id FROM customers LIMIT id")) is .Err(ExecError.NoSuchColumn("id"))
+    }
+}
+
+test "index is used for equality and range" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = open_shop()?
+        c.create_index(mut p, "orders_customer", "orders", "customer")?
+        let queries = ["customer = 3", "customer < 4", "customer <= 4", "customer > 3", "customer >= 3", "customer >= 3 AND quantity > 2"]
+        let searched: Vec<str> = []
+        for filter in queries {
+            let sql = "* FROM orders WHERE $filter ORDER BY id"
+            assert first_step(c, sql)?.starts_with("SEARCH orders USING INDEX orders_customer (customer ")
+            searched.push(rows(c, mut p, sql)?)
+        }
+        c.drop_index(mut p, "orders_customer")?
+        for i in 0..queries.len() {
+            let sql = "* FROM orders WHERE ${queries[i]} ORDER BY id"
+            assert first_step(c, sql)? == "SCAN orders"
+            assert rows(c, mut p, sql)? == searched[i]
+        }
+        assert rows(c, mut p, "id FROM orders WHERE customer >= 3 AND quantity > 2")? == "3 / 7 / 11 / 13"
+    }
+}
+
+test "every search finds what a scan does" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = open_shop()?
+        c.create_table(mut p, "t", [
+            engine.catalog.Column { name: "id", kind: .Integer, primary_key: true }
+            engine.catalog.Column { name: "i", kind: .Integer }
+            engine.catalog.Column { name: "r", kind: .Real }
+            engine.catalog.Column { name: "s", kind: .Text }
+        ])?
+        insert(c, mut p, "t", """
+            (-9223372036854775808, NULL, NULL, NULL), (-3, -9223372036854775808, -1e300, ''), (-1, -3, -2.5, 'a'),
+            (0, 0, 0.0, 'a'), (1, 2, 2.0, 'a'), (2, 2, 2.5, 'ab'), (3, 2, 2.5, 'B'), (4, 5, 5.0, 'é'), (5, NULL, NULL, NULL),
+            (8, 9007199254740993, 9007199254740992.0, 'zz'), (9223372036854775807, 9223372036854775807, 1e300, 'zz')
+            """)?
+        let constants = [
+            "NULL", "-9223372036854775808", "-4", "-3", "-1", "0", "1", "2", "3", "5", "8", "100", "9007199254740992", "9007199254740993"
+            "9223372036854775807", "-1e301", "-9223372036854775808.0", "-3.5", "-2.5", "0.0", "2.0", "2.5", "4.999", "9007199254740992.0"
+            "9223372036854775808.0", "1e301", "''", "'a'", "'aa'", "'b'", "'zz'", "'zzz'"
+        ]
+        let columns = ["i", "r", "s"]
+        for column in columns { c.create_index(mut p, "t_$column", "t", column)? }
+        // `NOT NOT` leaves the truth of a term alone, but hides it from the planner.
+        for column in ["id", "i", "r", "s"] {
+            for op in ["=", "<", "<=", ">", ">="] {
+                for constant in constants {
+                    for term in ["$column $op $constant", "$constant $op $column"] {
+                        let sql = "id FROM t WHERE $term ORDER BY id"
+                        assert first_step(c, sql)?.starts_with("SEARCH t USING ")
+                        std.test.assert_eq(term, rows(c, mut p, sql)?, rows(c, mut p, "id FROM t WHERE NOT NOT ($term) ORDER BY id")?)
+                    }
+                }
+            }
+        }
+        assert_rows(c, mut p, [
+            ("id FROM t WHERE i = 2.0", "1 / 2 / 3")
+            ("id FROM t WHERE r = 2", "1")
+            ("id FROM t WHERE id > 2.5 AND id < 100", "3 / 4 / 5 / 8")
+            ("id FROM t WHERE s > 'a' AND s < 'b'", "2")
+            ("id FROM t WHERE r < 0", "-3 / -1")
+            // Every number is less than any text.
+            ("COUNT(*) FROM t WHERE i < ''", "9")
+        ])?
+    }
+}
+
+test "joins on an index match those without" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = open_shop()?
+        c.create_table(mut p, "a", [engine.catalog.Column { name: "i", kind: .Integer }, engine.catalog.Column { name: "r", kind: .Real }])?
+        c.create_table(mut p, "b", [engine.catalog.Column { name: "i", kind: .Integer }, engine.catalog.Column { name: "r", kind: .Real }])?
+        for table in ["a", "b"] { insert(c, mut p, table, "(1, 1.0), (2, 2.5), (NULL, 2.0), (2, NULL), (3, 1.0)")? }
+        let joins = ["a.i = b.i", "a.r = b.i", "b.r = a.i", "b.r = a.r", "b.i = a.i AND b.r >= a.r"]
+        let query = "a.i, a.r, b.i, b.r FROM a JOIN b ON "
+        let order = "ORDER BY a.i, a.r, b.i, b.r"
+        let scanned = [rows(c, mut p, "$query $on $order")? for on in joins]
+        c.create_index(mut p, "b_i", "b", "i")?
+        c.create_index(mut p, "b_r", "b", "r")?
+        for i in 0..joins.len() {
+            assert engine.plan.explain(c, parsed("$query ${joins[i]}"))?[1].starts_with("  SEARCH b USING INDEX b_")
+            assert rows(c, mut p, "$query ${joins[i]} $order")? == scanned[i]
+            assert !scanned[i].is_empty()
+        }
+    }
+}
+
+test "primary key lookup" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = open_shop()?
+        assert first_step(c, "* FROM customers WHERE id = 3")? == "SEARCH customers USING PRIMARY KEY (= ?)"
+        assert_rows(c, mut p, [
+            ("name FROM customers WHERE id = 3", "Cam")
+            ("name FROM customers WHERE id = 3 AND name = 'Bo'", "")
+            ("name FROM customers WHERE id = 99", "")
+            ("name FROM customers WHERE id > 3", "Dee / Éa")
+        ])?
+    }
+}
+
+test "a limit without a sort reads only the rows it needs" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = open_shop()?
+        // Row 3 would overflow.
+        let big = "9223372036854775805 + id FROM customers"
+        assert rows(c, mut p, "$big LIMIT 2")? == "9223372036854775806 / 9223372036854775807"
+        assert (try run(c, mut p, "$big LIMIT 3")) is .Err(ExecError.Overflow)
+    }
+}
+
+test "arithmetic edges" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = open_shop()?
+        assert (try run(c, mut p, "9223372036854775807 + 1")) is .Err(ExecError.Overflow)
+        assert_rows(c, mut p, [("1 / 0, 7 / 2, -7 / 2, 7 / 2.0", "NULL|3|-3|3.5")])?
+
+        c.create_table(mut p, "big", [engine.catalog.Column { name: "a", kind: .Integer }])?
+        insert(c, mut p, "big", "(9223372036854775807)")?
+        assert rows(c, mut p, "SUM(a) FROM big")? == "9223372036854775807"
+        insert(c, mut p, "big", "(9223372036854775807)")?
+        assert (try run(c, mut p, "SUM(a) FROM big")) is .Err(ExecError.Overflow)
+        // An average is a `REAL` from the start.
+        assert rows(c, mut p, "AVG(a), SUM(a + 0.0) FROM big")? == "9.223372036854776e18|1.8446744073709552e19"
+
+        // Infinity and minus infinity have no sum, whatever comes after them.
+        c.create_table(mut p, "wide", [engine.catalog.Column { name: "a", kind: .Real }])?
+        insert(c, mut p, "wide", "(1e308 * 10), (-1e308 * 10), (1)")?
+        assert rows(c, mut p, "SUM(a), AVG(a), COUNT(a) FROM wide")? == "NULL|NULL|3"
+    }
+}
+
+test "errors" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = open_shop()?
+        let join = "FROM customers c JOIN orders o ON o.customer = c.id"
+        assert (try run(c, mut p, "nope FROM customers")) is .Err(ExecError.NoSuchColumn("nope"))
+        assert (try run(c, mut p, "x.id FROM customers")) is .Err(ExecError.NoSuchColumn("x.id"))
+        // An alias replaces the name of its table.
+        assert (try run(c, mut p, "customers.id FROM customers c")) is .Err(ExecError.NoSuchColumn("customers.id"))
+        assert (try run(c, mut p, "id $join")) is .Err(ExecError.AmbiguousColumn("id"))
+        assert (try run(c, mut p, "1 FROM customers c JOIN orders o ON customer = id")) is .Err(ExecError.AmbiguousColumn("id"))
+        assert (try run(c, mut p, "orders.id FROM orders JOIN orders ON 1")) is .Err(ExecError.AmbiguousColumn("orders.id"))
+        assert rows(c, mut p, "item $join WHERE city = 'London' LIMIT 1")? == "tea"
+        // A condition sees only the tables up to its own.
+        assert (try run(c, mut p, "1 FROM customers a JOIN orders o ON b.id = 1 JOIN customers b ON 1")) is .Err(ExecError.NoSuchColumn("b.id"))
+        assert (try run(c, mut p, "* FROM nope")) is .Err(ExecError.Schema(.NoSuchTable("nope")))
+        // Names are checked even if there is no row to use them on.
+        assert (try run(c, mut p, "nope FROM customers WHERE 0")) is .Err(ExecError.NoSuchColumn("nope"))
+        for sql in [
+            "id FROM orders WHERE COUNT(*) > 1"
+            "1 FROM customers c JOIN orders o ON SUM(o.id) = 1"
+            "1 FROM orders GROUP BY MAX(id)"
+            "SUM(MAX(id)) FROM orders"
+            "id, COUNT(*) FROM orders"
+            "id FROM orders ORDER BY COUNT(*)"
+            "id FROM orders GROUP BY customer"
+            "* FROM orders GROUP BY id"
+            "quantity + 1 FROM orders GROUP BY quantity + 2"
+            "customer FROM orders GROUP BY customer ORDER BY id"
+            // SQLite reads a lone number here as the position of a column.
+            "id FROM orders ORDER BY 1"
+            "id FROM orders GROUP BY 1"
+            "SUM(item) FROM orders"
+            "AVG(item) FROM orders WHERE id = 1"
+            "id FROM orders WHERE item"
+        ] { assert (try run(c, mut p, sql)) is .Err(ExecError.Misuse(_)) }
+    }
+}
+
+test "the deepest expressions can be run" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = open_shop()?
+        c.create_index(mut p, "orders_customer", "orders", "customer")?
+        let either = "id = 1${std.text.repeat(" OR id = 2", 499)}"
+        assert_rows(c, mut p, [
+            ("id FROM orders WHERE $either", "1 / 2")
+            ("id FROM orders WHERE customer = 1${std.text.repeat(" AND id < 9", 499)}", "1 / 2")
+            ("id${std.text.repeat(" + 1", 1000)} FROM orders WHERE id = 1", "1001")
+            ("id${std.text.repeat(" + 1", 1000)} FROM orders WHERE id = 1 GROUP BY id${std.text.repeat(" + 1", 1000)}", "1001")
+            ("SUM(id${std.text.repeat(" + 1", 1000)}) FROM orders WHERE id = 1", "1001")
+        ])?
+    }
+}
+
+test "a damaged index is reported" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = open_shop()?
+        c.create_index(mut p, "orders_customer", "orders", "customer")?
+        let .Some(orders) = c.table("orders") else { fail std.NotFound {} }
+        let _ = orders.tree.remove(mut p, engine.btree.encode_row_id(3))?
+        assert (try run(c, mut p, "* FROM orders WHERE customer = 3")) is .Err(ExecError.Schema(.Tree(.Pager(.Corrupt { .. }))))
+    }
+}

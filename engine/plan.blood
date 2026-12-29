@@ -1,0 +1,271 @@
+/// Decides how a `SELECT` runs: which tree finds the rows of each table, and what happens to the rows
+/// after that. [[engine.exec]] carries a [[Plan]] out, and [[explain]] shows it.
+///
+/// Every row has one layout. The columns of the tables come first, in the order the query names the
+/// tables, and in a grouped query the results of the aggregates follow. The slots of all expressions
+/// in a plan are positions in that row.
+namespace engine.plan
+
+/// A `SELECT`, checked against the schema and ready to run. The fields are in the order they apply.
+pub struct Plan {
+    /// The tables, outermost first. Each is read once for every row of those before it.
+    pub steps: Vec<Step>
+    /// What is left of `WHERE` once a search has taken its term. All must hold.
+    pub filter: Vec<engine.eval.Expr>
+    pub grouping: Option<Grouping>
+    pub outputs: Vec<Output>
+    pub order: Vec<SortKey>
+    /// `.None` for no limit.
+    pub limit: Option<u64>
+    pub offset: u64
+}
+
+/// Reading one table.
+pub struct Step {
+    pub table: engine.catalog.Table
+    /// Where the columns of `table` start in the row.
+    pub start: u64
+    /// `.None` reads the whole table.
+    pub search: Option<Search> = .None
+    /// The terms of `ON`, the one that `search` uses included. All must hold.
+    pub on: Vec<engine.eval.Expr>
+}
+
+/// Finding rows by a comparison that the order of a tree answers: `column op key`.
+pub struct Search {
+    /// `.None` searches the table itself, by its primary key.
+    pub index: Option<engine.catalog.Index>
+    /// One of `= < <= > >=`.
+    pub op: engine.ast.BinaryOp
+    /// Reads nothing but the columns of the tables before this one, so for the first it is constant.
+    pub key: engine.eval.Expr
+}
+
+/// Turning rows into groups. Rows whose `keys` are equal make one group, and no keys make one group of
+/// everything, even of no rows.
+pub struct Grouping {
+    pub keys: Vec<engine.eval.Expr>
+    pub aggregates: Vec<engine.eval.Aggregate>
+    /// Where their results start in the row, which is where the columns end.
+    pub start: u64
+}
+
+/// A column of the result.
+pub struct Output {
+    pub name: str
+    pub e: engine.eval.Expr
+}
+
+/// A term of `ORDER BY`.
+pub struct SortKey {
+    pub e: engine.eval.Expr
+    pub descending: bool
+}
+
+/// Plans a `SELECT`. This finds every mistake that does not depend on stored values.
+///
+/// The first table is searched if a term of `WHERE` compares its primary key or an indexed column with
+/// a constant. A term is an operand of the outermost `AND`s. `=` is preferred to a range, then the
+/// primary key to an index, then the term written first. A joined table is searched if a term of its
+/// `ON` says that such a column `=` something the earlier tables give. All other tables are scanned.
+pub fn build(c: engine.catalog.Catalog, s: engine.ast.Select) -> Plan fails { engine.exec.ExecError } {
+    let scope = engine.eval.Scope {}
+    let steps: Vec<Step> = []
+    if s.from is .Some(first) { steps.push(add_table(mut scope, c, first)?) }
+    for join in s.joins {
+        let step = add_table(mut scope, c, join.table)?
+        step.on = split_terms(scope.bind(join.on)?)
+        if step.find_search(step.on, [.Eq]) is .Some((search, _)) { step.search = .Some(search) }
+        steps.push(move step)
+    }
+    let filter = if s.filter is .Some(e) { split_terms(scope.bind(e)?) } else { [] }
+    if !steps.is_empty() && steps[0].find_search(filter, [.Eq, .Lt, .Le, .Gt, .Ge]) is .Some((search, term)) {
+        steps[0].search = .Some(search)
+        let _ = filter.try_remove(term)
+    }
+
+    let keys: Vec<engine.eval.Expr> = []
+    for e in s.group_by {
+        check_not_position(e, "GROUP BY")?
+        keys.push(scope.bind(e)?)
+    }
+    scope.aggregates = .Some([])
+    let outputs: Vec<Output> = []
+    for item in s.items { add_outputs(mut outputs, mut scope, item)? }
+    let order: Vec<SortKey> = []
+    for term in s.order_by { order.push(SortKey { e: bind_sort_key(mut scope, term.e, s.items)?, descending: term.descending }) }
+
+    let aggregates = scope.aggregates ?? []
+    let grouping: Option<Grouping> = .None
+    if !keys.is_empty() || !aggregates.is_empty() {
+        let found = Grouping { keys, aggregates, start: scope.columns.len() }
+        for output in outputs { found.check(output.e, output.name)? }
+        for i in 0..order.len() { found.check(order[i].e, engine.eval.to_sql(s.order_by[i].e))? }
+        grouping = .Some(found)
+    }
+    // A negative limit is no limit, as in SQLite.
+    let limit = whole_number(s.limit, "LIMIT")? ?? -1
+    let offset = whole_number(s.offset, "OFFSET")? ?? 0
+    if offset < 0 { fail .Misuse("OFFSET cannot be negative") }
+    Plan {
+        steps, filter, grouping, outputs, order
+        limit: if limit < 0 { .None } else { .Some(limit.to_u64()) }
+        offset: offset.to_u64()
+    }
+}
+
+/// The plan of a `SELECT` as text, one line per step:
+///
+/// ```text
+/// plan   = { table } [ "FILTER" ] [ "GROUP" ] [ "SORT" ] [ "LIMIT" ]
+/// table  = indent ( "SCAN " name | "SEARCH " name " USING " tree )
+/// tree   = "PRIMARY KEY (" op " ?)" | "INDEX " index " (" column " " op " ?)"
+/// op     = "=" | "<" | "<=" | ">" | ">="
+/// indent = two spaces for every table before this one
+/// ```
+///
+/// Tables are in the order the query names them, and each is read once for every row of those above
+/// it. Names are written as in the schema, never as aliases, and `?` stands for the value searched for.
+/// If the constant is on the left, the comparison is turned around: `3 < a` gives `a > ?`.
+///
+/// `FILTER` is there if `WHERE` has a term that the search of the first table does not cover, `GROUP`
+/// if there is a `GROUP BY` or an aggregate, `SORT` if there is an `ORDER BY`, and `LIMIT` if a limit or
+/// an offset can leave out rows. The `ON` of a join is checked while its table is read, so it has no
+/// line. A query without a table has no table line, and may have no lines at all.
+pub fn explain(c: engine.catalog.Catalog, s: engine.ast.Select) -> Vec<str> fails { engine.exec.ExecError } {
+    let plan = build(c, s)?
+    let lines = []
+    for i in 0..plan.steps.len() { lines.push("${std.text.repeat("  ", i)}${plan.steps[i].describe()}") }
+    if !plan.filter.is_empty() { lines.push("FILTER") }
+    if plan.grouping is .Some(_) { lines.push("GROUP") }
+    if !plan.order.is_empty() { lines.push("SORT") }
+    if plan.limit is .Some(_) || plan.offset > 0 { lines.push("LIMIT") }
+    lines
+}
+
+priv fn Step.describe(s: Step) -> str {
+    let table = s.table.name
+    let .Some(search) = s.search else { return "SCAN $table" }
+    let op = engine.eval.operator(search.op).0
+    match search.index {
+        .None => "SEARCH $table USING PRIMARY KEY ($op ?)"
+        .Some(index) => "SEARCH $table USING INDEX ${index.name} (${s.table.columns[index.column].name} $op ?)"
+    }
+}
+
+/// Finds a table and adds its columns to the scope.
+priv fn add_table(mut scope: engine.eval.Scope, c: engine.catalog.Catalog, t: engine.ast.TableRef) -> Step fails { engine.exec.ExecError } {
+    let table = c.require_table(t.name) catch { e => fail .Schema(e) }
+    let start = scope.columns.len()
+    let called = if t.alias is .Some(alias) { alias.clone() } else { t.name.clone() }
+    for column in table.columns { scope.columns.push(engine.eval.ScopeColumn { table: called.clone(), name: column.name.clone() }) }
+    Step { table: table.to_owned(), start, on: [] }
+}
+
+/// Takes the `AND`s at the top of `e` apart. All terms hold for exactly the rows that `e` does.
+priv fn split_terms(move e: engine.eval.Expr) -> Vec<engine.eval.Expr> {
+    let terms = []
+    // A loop, since `AND`s can be nested a thousand deep.
+    let pending: Vec<engine.eval.Expr> = [e]
+    while (try pending.pop()) is .Ok(next) {
+        match move next {
+            .Binary { op: .And, l, r } => {
+                pending.push(r.take())
+                pending.push(l.take())
+            }
+            term => terms.push(term)
+        }
+    }
+    terms
+}
+
+/// The best search that one of `terms` allows with an operator from `ops`, and which term that is.
+priv fn Step.find_search(s: Step, terms: [engine.eval.Expr], ops: [engine.ast.BinaryOp]) -> Option<(Search, u64)> {
+    let best: Option<(Search, u64)> = .None
+    for i in 0..terms.len() {
+        let .Binary { op, l, r } = terms[i] else { continue }
+        for found in [s.search_on(l.view(), op, r.view()), s.search_on(r.view(), turned_around(op), l.view())] {
+            if found is .Some(search) && ops.any({ allowed => allowed == search.op }) && (best is .None || best is .Some((other, _)) && search.rank() < other.rank()) {
+                best = .Some((search.clone(), i))
+            }
+        }
+    }
+    best
+}
+
+/// The search that answers `column op key`, if `column` is one this table can be searched by.
+priv fn Step.search_on(s: Step, column: engine.eval.Expr, op: engine.ast.BinaryOp, key: engine.eval.Expr) -> Option<Search> {
+    let .Slot(slot) = column else { return .None }
+    if slot < s.start || !key.is_built_from({ part => part is .Slot(i) && i < s.start }) { return .None }
+    let at = slot - s.start
+    if s.table.primary_key() == .Some(at) { return .Some(Search { index: .None, op, key: key.clone() }) }
+    let i = s.table.indexes.find_index({ index => index.column == at }) ?? return .None
+    .Some(Search { index: .Some(s.table.indexes[i].clone()), op, key: key.clone() })
+}
+
+/// The lower the better.
+priv fn Search.rank(s: Search) -> u64 { (if s.op == .Eq { 0 } else { 2 }) + (if s.index is .None { 0 } else { 1 }) }
+
+/// The operator that means the same with its sides exchanged.
+priv fn turned_around(op: engine.ast.BinaryOp) -> engine.ast.BinaryOp {
+    match op {
+        .Lt => .Gt
+        .Le => .Ge
+        .Gt => .Lt
+        .Ge => .Le
+        _ => op
+    }
+}
+
+/// Adds what one item of the `SELECT` list gives.
+priv fn add_outputs(mut outputs: Vec<Output>, mut scope: engine.eval.Scope, item: engine.ast.SelectItem) fails { engine.exec.ExecError } {
+    match item {
+        .Star => {
+            if scope.columns.is_empty() { fail .Misuse("* needs a FROM clause") }
+            for i in 0..scope.columns.len() { outputs.push(Output { name: scope.columns[i].name.clone(), e: .Slot(i) }) }
+        }
+        .Expr { e, alias } => {
+            let bound = scope.bind(e)?
+            let name = if alias is .Some(alias) {
+                alias.clone()
+            } else if e is .Column { .. } && bound is .Slot(i) {
+                scope.columns[i].name.clone()
+            } else {
+                engine.eval.to_sql(e)
+            }
+            outputs.push(Output { name, e: bound })
+        }
+    }
+}
+
+/// Binds a term of `ORDER BY`. One that is only a name means the output with that alias, if there is one,
+/// before any column of a table.
+priv fn bind_sort_key(mut scope: engine.eval.Scope, e: engine.ast.Expr, items: [engine.ast.SelectItem]) -> engine.eval.Expr fails { engine.exec.ExecError } {
+    check_not_position(e, "ORDER BY")?
+    if e is .Column { table: .None, name } {
+        for item in items {
+            if item is .Expr { e: output, alias: .Some(alias) } && alias.eq_ignore_ascii_case(name) { return scope.bind(output)? }
+        }
+    }
+    scope.bind(e)?
+}
+
+/// Refuses a lone integer, which SQLite takes as the position of an output. Sorting or grouping by it
+/// as a constant would do nothing, without a word.
+priv fn check_not_position(e: engine.ast.Expr, clause: str) fails { engine.exec.ExecError } {
+    if e is .Literal(.Int(_)) { fail .Misuse("$clause needs an expression, not the position of a column") }
+}
+
+/// Refuses an expression that could differ between the rows of one group.
+priv fn Grouping.check(g: Grouping, e: engine.eval.Expr, name: str) fails { engine.exec.ExecError } {
+    if !e.is_built_from({ part => part is .Slot(i) && i >= g.start || g.keys.contains(part) }) {
+        fail .Misuse("$name must be in GROUP BY or inside an aggregate")
+    }
+}
+
+/// The value of a `LIMIT` or `OFFSET`, which has no columns to use.
+priv fn whole_number(e: Option<engine.ast.Expr>, clause: str) -> Option<i64> fails { engine.exec.ExecError } {
+    let .Some(given) = e else { return .None }
+    let scope = engine.eval.Scope {}
+    if scope.bind(given)?.eval([])? is .Int(n) { .Some(n) } else { fail .Misuse("$clause needs an integer") }
+}

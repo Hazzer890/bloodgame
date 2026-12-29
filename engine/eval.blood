@@ -1,0 +1,308 @@
+/// Expressions, bound to the columns of a row and evaluated.
+///
+/// [[Scope.bind]] looks up every name once, so a wrong one fails even where there is no row to
+/// evaluate, and [[Expr.eval]] only reads positions. An aggregate gets a position too, after the
+/// columns: whoever computes the [[Scope.aggregates]] appends their results to the row.
+///
+/// Truth has three values, as in SQL. A comparison gives `Int(1)`, `Int(0)` or `Null`. Used as a
+/// condition, any number but zero is true. Text is never taken for a number.
+namespace engine.eval
+
+/// An expression whose names have become positions in a row.
+@derive(Eq, Show)
+pub enum Expr {
+    Literal(engine.value.Value)
+    /// The value at this position of the row.
+    Slot(u64)
+    Unary { op: engine.ast.UnaryOp, e: Box<Expr> }
+    Binary { op: engine.ast.BinaryOp, l: Box<Expr>, r: Box<Expr> }
+    IsNull { e: Box<Expr>, negated: bool }
+}
+
+/// An aggregate over many rows. Only `COUNT(*)` has no `arg`.
+@derive(Eq, Show)
+pub struct Aggregate {
+    pub f: engine.ast.AggregateFn
+    pub arg: Option<Expr>
+}
+
+/// What one position of a row is called. `table` is the alias if the query gives one.
+@derive(Eq, Show)
+pub struct ScopeColumn {
+    pub table: str
+    pub name: str
+}
+
+/// The names an expression may use.
+pub struct Scope {
+    /// The columns of the row, in order.
+    pub columns: Vec<ScopeColumn> = []
+    /// Collects the aggregates that [[Scope.bind]] meets, or is `.None` where they are not allowed.
+    pub aggregates: Option<Vec<Aggregate>> = .None
+}
+
+/// Resolves the names in `e`. After a failure `aggregates` may be incomplete.
+pub fn Scope.bind(mut s: Scope, e: engine.ast.Expr) -> Expr fails { engine.exec.ExecError } {
+    match e {
+        .Literal(v) => .Literal(v.clone())
+        .Column { table, name } => .Slot(s.find(table, name)?)
+        .Unary { op, e: operand } => .Unary { op, e: Box.new(s.bind(operand.view())?) }
+        .Binary { op, l, r } => .Binary { op, l: Box.new(s.bind(l.view())?), r: Box.new(s.bind(r.view())?) }
+        .IsNull { e: operand, negated } => .IsNull { e: Box.new(s.bind(operand.view())?), negated }
+        .Aggregate { f, arg } => s.bind_aggregate(f, arg)?
+    }
+}
+
+/// The position of a column. Names match without regard to ASCII case.
+priv fn Scope.find(s: Scope, table: Option<str>, name: str) -> u64 fails { engine.exec.ExecError } {
+    let found = [
+        i for i in 0..s.columns.len()
+        if s.columns[i].name.eq_ignore_ascii_case(name) && (table is .None || table is .Some(t) && s.columns[i].table.eq_ignore_ascii_case(t))
+    ]
+    if found.len() == 1 { return found[0] }
+    let written = if table is .Some(t) { "$t.$name" } else { name.clone() }
+    if found.is_empty() { fail .NoSuchColumn(written) } else { fail .AmbiguousColumn(written) }
+}
+
+priv fn Scope.bind_aggregate(mut s: Scope, f: engine.ast.AggregateFn, arg: Option<Box<engine.ast.Expr>>) -> Expr fails { engine.exec.ExecError } {
+    // Taken while `arg` is bound, so that an aggregate inside it is refused.
+    let .Some(aggregates) = s.aggregates.take() else {
+        fail .Misuse("an aggregate can only be in the SELECT list or ORDER BY, and not inside another")
+    }
+    let bound: Option<Expr> = if arg is .Some(e) { .Some(s.bind(e.view())?) } else { .None }
+    aggregates.push(Aggregate { f, arg: bound })
+    let slot = s.columns.len() + aggregates.len() - 1
+    s.aggregates = .Some(move aggregates)
+    .Slot(slot)
+}
+
+/// The value of `e` for one row, laid out as in the [[Scope]] that bound it.
+pub fn Expr.eval(e: Expr, row: [engine.value.Value]) -> engine.value.Value fails { engine.exec.ExecError } {
+    match e {
+        .Literal(v) => v.clone()
+        .Slot(i) => row[i].clone()
+        .Unary { op: .Neg, e: operand } => negate(operand.view().eval(row)?)?
+        .Unary { op: .Not, e: operand } => truth_value(truth(operand.view().eval(row)?)?.map { move is_true => !is_true })
+        .IsNull { e: operand, negated } => truth_value(.Some((operand.view().eval(row)? is .Null) != negated))
+        .Binary { op, l, r } => {
+            let left = l.view().eval(row)?
+            // The left side may settle it, and then the right side must not get the chance to fail.
+            if op is .And | .Or && truth(left)? == .Some(op == .Or) { return truth_value(.Some(op == .Or)) }
+            combine(op, left, r.view().eval(row)?)?
+        }
+    }
+}
+
+/// Whether `e` is true for `row`, and not false or `Null`.
+pub fn Expr.holds(e: Expr, row: [engine.value.Value]) -> bool fails { engine.exec.ExecError } {
+    truth(e.eval(row)?)? == .Some(true)
+}
+
+/// Whether `e` is made of nothing but constants and parts that `is_given` accepts.
+pub fn Expr.is_built_from(e: Expr, is_given: Expr -> bool) -> bool {
+    is_given(e) || match e {
+        .Literal(_) => true
+        .Slot(_) => false
+        .Unary { e: operand, .. } | .IsNull { e: operand, .. } => operand.view().is_built_from(is_given)
+        .Binary { l, r, .. } => l.view().is_built_from(is_given) && r.view().is_built_from(is_given)
+    }
+}
+
+/// Applies a binary operator to two values.
+pub fn combine(op: engine.ast.BinaryOp, a: engine.value.Value, b: engine.value.Value) -> engine.value.Value fails { engine.exec.ExecError } {
+    let order = engine.value.compare(a, b)
+    truth_value(.Some(match op {
+        .And | .Or => return connect(truth(a)?, truth(b)?, op == .Or)
+        _ if a is .Null || b is .Null => return .Null
+        .Add | .Sub | .Mul | .Div => return arithmetic(op, a, b)?
+        .Eq => order == .Equal
+        .Ne => order != .Equal
+        .Lt => order == .Less
+        .Le => order != .Greater
+        .Gt => order == .Greater
+        .Ge => order != .Less
+        .Like => {
+            if a is .Text(text) && b is .Text(pattern) { like(text, pattern) } else { fail .Misuse("LIKE needs text on both sides") }
+        }
+    }))
+}
+
+/// `AND` and `OR`. A side equal to `settles` decides the result alone, even next to a `Null`.
+priv fn connect(a: Option<bool>, b: Option<bool>, settles: bool) -> engine.value.Value {
+    if a == .Some(settles) || b == .Some(settles) { return truth_value(.Some(settles)) }
+    truth_value(if a is .None || b is .None { .None } else { .Some(!settles) })
+}
+
+/// `+ - * /` on numbers. Two `Int`s give an `Int`, and anything else a `Real`.
+priv fn arithmetic(op: engine.ast.BinaryOp, a: engine.value.Value, b: engine.value.Value) -> engine.value.Value fails { engine.exec.ExecError } {
+    if a is .Int(x) && b is .Int(y) {
+        return try {
+            .Int(match op {
+                .Add => x.checked_add(y)?
+                .Sub => x.checked_sub(y)?
+                .Mul => x.checked_mul(y)?
+                _ => x.checked_div(y)?
+            })
+        } catch {
+            std.DivByZero {} => .Null
+            std.Overflow {} => fail engine.exec.ExecError.Overflow
+        }
+    }
+    let (x, y) = (to_real(a)?, to_real(b)?)
+    if op == .Div && y == 0.0 { return .Null }
+    let result = match op {
+        .Add => x + y
+        .Sub => x - y
+        .Mul => x * y
+        _ => x / y
+    }
+    if result.is_nan() { .Null } else { .Real(result) }
+}
+
+priv fn negate(v: engine.value.Value) -> engine.value.Value fails { engine.exec.ExecError } {
+    match v {
+        .Null => .Null
+        .Int(i) => .Int(i.checked_neg() catch { _ => fail .Overflow })
+        .Real(_) | .Text(_) => .Real(-to_real(v)?)
+    }
+}
+
+priv fn to_real(v: engine.value.Value) -> f64 fails { engine.exec.ExecError } {
+    match v {
+        .Int(i) => i.to_f64()
+        .Real(r) => r
+        .Null | .Text(_) => fail .Misuse("arithmetic needs numbers, not text")
+    }
+}
+
+/// Reads a value as a condition. `.None` is SQL's unknown.
+priv fn truth(v: engine.value.Value) -> Option<bool> fails { engine.exec.ExecError } {
+    match v {
+        .Null => .None
+        .Int(i) => .Some(i != 0)
+        .Real(r) => .Some(r != 0.0)
+        .Text(_) => fail .Misuse("a condition needs a number, not text")
+    }
+}
+
+priv fn truth_value(t: Option<bool>) -> engine.value.Value {
+    match t {
+        .None => .Null
+        .Some(is_true) => .Int(if is_true { 1 } else { 0 })
+    }
+}
+
+/// Whether all of `text` matches `pattern`, where `%` stands for any run of characters and `_` for
+/// one. ASCII letters match in either case.
+priv fn like(text: str, pattern: str) -> bool {
+    let t: u64 = 0
+    let p: u64 = 0
+    // The pattern after the last `%`, and where in the text it is being tried. Only this one ever
+    // has to move, since an earlier `%` could reach no match that a later one cannot.
+    let retry: Option<(u64, u64)> = .None
+    while t < text.len() || p < pattern.len() {
+        if p < pattern.len() && pattern.byte(p) == '%' {
+            p += 1
+            retry = .Some((p, t))
+        } else if p < pattern.len() && t < text.len() && pattern.byte(p) == '_' {
+            p += 1
+            t += std.text.decode_char(text, t).len
+        } else if p < pattern.len() && t < text.len() && std.text.ascii_lower(pattern.byte(p)) == std.text.ascii_lower(text.byte(t)) {
+            p += 1
+            t += 1
+        } else if retry is .Some((after, from)) && from < text.len() {
+            p = after
+            t = from + std.text.decode_char(text, from).len
+            retry = .Some((after, t))
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// How tightly the operators bind that are in no table. See [[operator]] for the others.
+priv const NOT_LEVEL: u64 = 3
+priv const EQUALITY_LEVEL: u64 = 4
+priv const NEG_LEVEL: u64 = 8
+priv const ATOM_LEVEL: u64 = 9
+
+/// Writes `e` as SQL, with only the parentheses it needs.
+pub fn to_sql(e: engine.ast.Expr) -> str {
+    let out = ""
+    push_sql(mut out, e)
+    out
+}
+
+priv fn push_sql(mut out: str, e: engine.ast.Expr) {
+    match e {
+        .Literal(v) => push_literal(mut out, v)
+        .Column { table, name } => out.push(if table is .Some(t) { "$t.$name" } else { name })
+        .Unary { op, e: operand } => {
+            out.push(if op == .Not { "NOT " } else { "-" })
+            push_operand(mut out, operand.view(), if op == .Not { NOT_LEVEL } else { ATOM_LEVEL })
+        }
+        .Binary { op, l, r } => {
+            let (symbol, level) = operator(op)
+            push_operand(mut out, l.view(), level)
+            out.push(" $symbol ")
+            push_operand(mut out, r.view(), level + 1)
+        }
+        .IsNull { e: operand, negated } => {
+            push_operand(mut out, operand.view(), EQUALITY_LEVEL)
+            out.push(if negated { " IS NOT NULL" } else { " IS NULL" })
+        }
+        .Aggregate { f, arg } => {
+            out.push(match f {
+                .Count => "COUNT("
+                .Sum => "SUM("
+                .Min => "MIN("
+                .Max => "MAX("
+                .Avg => "AVG("
+            })
+            if arg is .Some(operand) { push_sql(mut out, operand.view()) } else { out.push("*") }
+            out.push(")")
+        }
+    }
+}
+
+/// Writes `e` where the grammar wants something that binds at least as tightly as `level`.
+priv fn push_operand(mut out: str, e: engine.ast.Expr, level: u64) {
+    let own = match e {
+        .Literal(_) | .Column { .. } | .Aggregate { .. } => ATOM_LEVEL
+        .Unary { op, .. } => if op == .Not { NOT_LEVEL } else { NEG_LEVEL }
+        .Binary { op, .. } => operator(op).1
+        .IsNull { .. } => EQUALITY_LEVEL
+    }
+    if own < level { out.push("(") }
+    push_sql(mut out, e)
+    if own < level { out.push(")") }
+}
+
+priv fn push_literal(mut out: str, v: engine.value.Value) {
+    match v {
+        .Null => out.push("NULL")
+        .Int(i) => out.push_i64(i)
+        .Real(r) => out.push("$r")
+        .Text(s) => out.push("'${s.replace("'", "''")}'")
+    }
+}
+
+/// How an operator is written and how tightly it binds.
+pub fn operator(op: engine.ast.BinaryOp) -> (str, u64) {
+    match op {
+        .Or => ("OR", 1)
+        .And => ("AND", 2)
+        .Eq => ("=", EQUALITY_LEVEL)
+        .Ne => ("<>", EQUALITY_LEVEL)
+        .Like => ("LIKE", EQUALITY_LEVEL)
+        .Lt => ("<", 5)
+        .Le => ("<=", 5)
+        .Gt => (">", 5)
+        .Ge => (">=", 5)
+        .Add => ("+", 6)
+        .Sub => ("-", 6)
+        .Mul => ("*", 7)
+        .Div => ("/", 7)
+    }
+}

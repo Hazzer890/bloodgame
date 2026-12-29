@@ -1,0 +1,265 @@
+/// Runs statements against the catalog's trees.
+///
+/// A `SELECT` pulls one joined row at a time, so a scan or a join takes no more memory than one row.
+/// Grouping keeps one row per group, and sorting keeps every row of the result.
+namespace engine.exec
+
+/// Why a statement could not run.
+@derive(Show)
+pub enum ExecError {
+    /// The schema has no such table, or the database could not be read.
+    Schema(engine.catalog.SchemaError)
+    /// Written as in the query, so with the table if the query gave one.
+    NoSuchColumn { name: str }
+    /// Several tables have the column.
+    AmbiguousColumn { name: str }
+    /// Integer arithmetic or a `SUM` left the range of an `INTEGER`.
+    Overflow
+    /// The statement makes no sense, for example an aggregate in `WHERE` or text in a sum.
+    Misuse { why: str }
+}
+
+/// The result of a query.
+@derive(Eq, Show)
+pub struct Rows {
+    pub columns: Vec<str>
+    /// Each has one value per column.
+    pub rows: Vec<Vec<engine.value.Value>>
+}
+
+/// Walks the tables of a plan as nested loops, the last table innermost.
+priv struct Source {
+    /// The values of the tables that have a cursor. The rest of the row is not read yet.
+    row: Vec<engine.value.Value> = []
+    /// One per table, down to the innermost that has been reached.
+    cursors: Vec<engine.btree.Cursor> = []
+    is_started: bool = false
+    key: std.bytes.Bytes = std.bytes.Bytes.new()
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// The rows seen so far that belong together.
+priv struct Group {
+    /// The first of them. It speaks for all, since a plan reads only what they have in common.
+    row: Vec<engine.value.Value>
+    totals: Vec<Total>
+}
+
+/// An aggregate that is part way through its rows.
+priv struct Total {
+    /// How many values were not `Null`.
+    count: u64 = 0
+    value: engine.value.Value
+}
+
+/// A row of the result, with what it is sorted by.
+priv struct Found {
+    sort_key: Vec<engine.value.Value>
+    values: Vec<engine.value.Value>
+}
+
+/// Runs a `SELECT`. It only reads, in a transaction or outside one. Without `ORDER BY`, rows come in the
+/// order the plan finds them, and groups in the order of their first rows.
+pub fn select(c: engine.catalog.Catalog, mut p: engine.pager.Pager, s: engine.ast.Select) -> Rows needs { engine.disk.Disk } fails { ExecError } {
+    let plan = engine.plan.build(c, s)?
+    let end = if plan.limit is .Some(n) { plan.offset.saturating_add(n) } else { std.u64.MAX }
+    // Rows that a sort may still move into the limit all have to be found.
+    let wanted = if plan.order.is_empty() { end } else { std.u64.MAX }
+    let found: Vec<Found> = []
+    if plan.grouping is .Some(grouping) {
+        for row in read_groups(plan, grouping, mut p)? {
+            if found.len() == wanted { break }
+            found.push(evaluate(plan, row)?)
+        }
+    } else {
+        let source = Source {}
+        while found.len() < wanted && source.next(plan, mut p)? { found.push(evaluate(plan, source.row)?) }
+    }
+    found.sort_by { a, b => compare_keys(plan.order, a.sort_key, b.sort_key) }
+    found.truncate(end)
+    let rows = []
+    let to_skip = plan.offset
+    for row in move found {
+        if to_skip > 0 { to_skip -= 1 } else { rows.push(row.values) }
+    }
+    Rows { columns: [output.name.clone() for output in plan.outputs], rows }
+}
+
+priv fn evaluate(plan: engine.plan.Plan, row: [engine.value.Value]) -> Found fails { ExecError } {
+    Found {
+        sort_key: [key.e.eval(row)? for key in plan.order]
+        values: [output.e.eval(row)? for output in plan.outputs]
+    }
+}
+
+priv fn compare_keys(order: [engine.plan.SortKey], a: [engine.value.Value], b: [engine.value.Value]) -> Ordering {
+    for i in 0..order.len() {
+        let one = engine.value.compare(a[i], b[i])
+        if one != .Equal { return if order[i].descending { one.reverse() } else { one } }
+    }
+    .Equal
+}
+
+/// Moves on to the next row that passes every `ON` and the `WHERE`. Returns false once there is none.
+/// A plan without tables has one empty row.
+priv fn Source.next(mut s: Source, plan: engine.plan.Plan, mut p: engine.pager.Pager) -> bool needs { engine.disk.Disk } fails { ExecError } {
+    // Whether `row` has passed so far and is ready for the next table.
+    let is_ready = !s.is_started
+    s.is_started = true
+    loop {
+        if is_ready {
+            if s.cursors.len() < plan.steps.len() {
+                if open(plan.steps[s.cursors.len()], s.row, mut p)? is .Some(cursor) { s.cursors.push(cursor) }
+            } else if all_hold(plan.filter, s.row)? {
+                return true
+            }
+        }
+        if s.cursors.is_empty() { return false }
+        is_ready = s.advance(plan.steps[s.cursors.len() - 1], mut p)?
+    }
+}
+
+/// Reads the next row of the innermost open table into `row`, and says whether it passes `ON`. At the
+/// end of the table this closes it instead.
+priv fn Source.advance(mut s: Source, step: engine.plan.Step, mut p: engine.pager.Pager) -> bool needs { engine.disk.Disk } fails { ExecError } {
+    s.row.truncate(step.start)
+    let last = s.cursors.len() - 1
+    try {
+        if !s.cursors[last].next(mut p, mut s.key, mut s.data)? {
+            s.cursors.truncate(last)
+            return false
+        }
+        if step.search is .Some(search) && search.index is .Some(index) { read_indexed(step.table, index, mut p, s.key, mut s.data)? }
+        s.row.append_move(step.table.decode_row(s.data)?)
+    } catch { e => fail .Schema(.Tree(e)) }
+    all_hold(step.on, s.row)?
+}
+
+/// Reads the row that an index entry points to.
+priv fn read_indexed(t: engine.catalog.Table, index: engine.catalog.Index, mut p: engine.pager.Pager, entry: [u8], mut out: std.bytes.Bytes) needs { engine.disk.Disk } fails { engine.btree.TreeError } {
+    let fields = engine.record.decode(entry) ?? []
+    if fields.len() == 2 && fields[1] is .Int(id) && t.tree.get(mut p, engine.btree.encode_row_id(id), mut out)? { return }
+    fail .Pager(.Corrupt { page: index.tree.root.n, what: "index entry has no row" })
+}
+
+/// Starts on the rows of a table that may go with `row`. `.None` means that there are none.
+priv fn open(step: engine.plan.Step, row: [engine.value.Value], mut p: engine.pager.Pager) -> Option<engine.btree.Cursor> needs { engine.disk.Disk } fails { ExecError } {
+    let .Some(search) = step.search else {
+        return .Some(step.table.tree.scan(mut p, .None, .None) catch { e => fail .Schema(.Tree(e)) })
+    }
+    let key = search.key.eval(row)?
+    // No comparison with `Null` is true.
+    if key is .Null { return .None }
+    let tree = if search.index is .Some(index) { index.tree } else { step.table.tree }
+    let lo = match search.op {
+        .Eq | .Ge => bound(tree.kind, key, false)
+        .Gt => bound(tree.kind, key, true)
+        // `Null` comes first in an index, and is not less than anything.
+        _ => bound(tree.kind, .Null, true)
+    } ?? return .None
+    let hi: Option<Vec<u8>> = match search.op {
+        .Eq | .Le => bound(tree.kind, key, true)
+        .Lt => bound(tree.kind, key, false)
+        _ => .None
+    }
+    try {
+        .Some(if hi is .Some(hi) { tree.scan(mut p, .Some(lo), .Some(hi))? } else { tree.scan(mut p, .Some(lo), .None)? })
+    } catch { e => fail .Schema(.Tree(e)) }
+}
+
+/// The place in a tree just before every entry for the value `v`, or just after them if `is_after`.
+/// `.None` is the end of the tree.
+///
+/// An index entry is the record `(value, row id)`. The record `(v)` sorts before all of those that begin
+/// with `v`, and `(v, '')` after them, since text sorts after every number. This holds for any type of
+/// `v`. Row ids are whole numbers, so there the place is the first id that is not less than `v`, or that
+/// is greater.
+priv fn bound(kind: engine.btree.KeyKind, v: engine.value.Value, is_after: bool) -> Option<Vec<u8>> {
+    if kind == .Record {
+        let key = std.bytes.Bytes.new()
+        engine.record.encode([v.clone()], mut key)
+        if is_after { engine.record.encode([.Text("")], mut key) }
+        return .Some(key.into_vec())
+    }
+    // Rounding a real toward zero can land on either side of it, but skips no id in between.
+    let near = match v {
+        .Null => std.i64.MIN
+        .Int(i) => i
+        .Real(r) => r.to_i64()
+        .Text(_) => std.i64.MAX
+    }
+    let order = engine.value.compare(.Int(near), v)
+    if order == .Less || is_after && order == .Equal { near = near.checked_add(1) ?? return .None }
+    .Some(engine.btree.encode_row_id(near).to_vec())
+}
+
+priv fn all_hold(terms: [engine.eval.Expr], row: [engine.value.Value]) -> bool fails { ExecError } {
+    for term in terms {
+        if !term.holds(row)? { return false }
+    }
+    true
+}
+
+/// Reads every row and gives one for each group, as a grouped [[engine.plan.Plan]] expects it.
+priv fn read_groups(plan: engine.plan.Plan, grouping: engine.plan.Grouping, mut p: engine.pager.Pager) -> Vec<Vec<engine.value.Value>> needs { engine.disk.Disk } fails { ExecError } {
+    let groups: Vec<Group> = []
+    // Without keys there is one group even if there are no rows, and nothing reads its columns.
+    if grouping.keys.is_empty() { groups.push(Group.new(grouping, Vec.filled(grouping.start, engine.value.Value.Null))) }
+    // Each key has the same place here as its group has in `groups`.
+    let places: Map<Vec<u8>, ()> = Map.new()
+    let source = Source {}
+    while source.next(plan, mut p)? {
+        let key = std.bytes.Bytes.new()
+        for e in grouping.keys { engine.record.encode([one_zero(e.eval(source.row)?)], mut key) }
+        let at = places.ensure(key.into_vec(), ())
+        if at == groups.len() { groups.push(Group.new(grouping, source.row)) }
+        for i in 0..grouping.aggregates.len() { groups[at].totals[i].add(grouping.aggregates[i], source.row)? }
+    }
+    let rows = []
+    for group in move groups {
+        let row = group.row
+        for i in 0..group.totals.len() { row.push(group.totals[i].finish(grouping.aggregates[i].f)?) }
+        rows.push(row)
+    }
+    rows
+}
+
+/// Turns `-0.0` into `0.0`. The two are equal, but their encodings are not.
+priv fn one_zero(move v: engine.value.Value) -> engine.value.Value { if v is .Real(r) { .Real(r + 0.0) } else { v } }
+
+priv fn Group.new(grouping: engine.plan.Grouping, row: [engine.value.Value]) -> Group {
+    Group { row: row.to_vec(), totals: [Total.new(aggregate.f) for aggregate in grouping.aggregates] }
+}
+
+/// A sum starts at zero, whose type gives `AVG` a `Real` whatever it adds up.
+priv fn Total.new(f: engine.ast.AggregateFn) -> Total {
+    Total {
+        value: match f {
+            .Sum => .Int(0)
+            .Avg => .Real(0.0)
+            .Count | .Min | .Max => .Null
+        }
+    }
+}
+
+/// Counts in one more row.
+priv fn Total.add(mut t: Total, a: engine.eval.Aggregate, row: [engine.value.Value]) fails { ExecError } {
+    let v: engine.value.Value = if a.arg is .Some(e) { e.eval(row)? } else { .Int(1) }
+    if v is .Null { return }
+    t.count += 1
+    match a.f {
+        .Count => {}
+        .Sum | .Avg => t.value = engine.eval.combine(.Add, t.value, v)?
+        .Min => if t.count == 1 || engine.value.compare(v, t.value) == .Less { t.value = v }
+        .Max => if t.count == 1 || engine.value.compare(v, t.value) == .Greater { t.value = v }
+    }
+}
+
+priv fn Total.finish(t: Total, f: engine.ast.AggregateFn) -> engine.value.Value fails { ExecError } {
+    match f {
+        .Count => .Int(t.count.to_i64())
+        _ if t.count == 0 => .Null
+        .Avg => engine.eval.combine(.Div, t.value, .Int(t.count.to_i64()))?
+        .Sum | .Min | .Max => t.value.clone()
+    }
+}
