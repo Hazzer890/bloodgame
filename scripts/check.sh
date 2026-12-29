@@ -23,7 +23,7 @@ no_caps() { grep -n '^ *caps: \[\]$' engine/package.blood; }
 # Outside tests, only engine/disk_live.blood may name the host's files or foreign code. Prints every line that
 # breaks this. Comments may name them.
 no_io() {
-    ! ls engine/*.blood | grep -vE '(/disk_live|_tests)\.blood$' | xargs grep -nE 'std\.sys|std\.os|extern' |
+    ! find engine -name '*.blood' | grep -vE '(/disk_live|_tests)\.blood$' | xargs grep -nE 'std\.sys|std\.os|extern' |
         grep -vE '^[^:]+:[0-9]+: *//'
 }
 
