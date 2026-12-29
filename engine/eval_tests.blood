@@ -181,18 +181,41 @@ test "to_sql writes an expression as it could have been typed" {
     assert to_sql(parsed("a not like b")) == "NOT a LIKE b"
 }
 
+test "to_sql and the parser agree on precedence" {
+    let operators = ["OR", "AND", "=", "<>", "LIKE", "<", "<=", ">", ">=", "+", "-", "*", "/"]
+    for one in operators {
+        for two in operators {
+            for sql in [
+                "a $one b $two c", "(a $one b) $two c", "a $one (b $two c)", "NOT a $one b $two c", "(NOT a) $one b", "a $one (NOT b) $two c"
+                "-(a $one b) $two c", "(a $one b) IS NULL $two c", "((a $one b) IS NULL) $two c", "a $one (b IS NULL)"
+            ] {
+                // `IS NULL` before a tighter operator needs its parentheses.
+                let script = engine.parser.parse("SELECT $sql") ?? []
+                if script.is_empty() { continue }
+                let e = parsed(sql)
+                assert parsed(to_sql(e)) == e
+            }
+        }
+    }
+}
+
 test "the deepest expressions can be evaluated" {
-    // What the parser allows at most: 1000 operators with a left side, 200 levels of nesting.
-    let chain = std.text.repeat(" + 1", 1000)
-    assert value("1$chain")? == .Int(1001)
-    assert value("0${std.text.repeat(" OR 0", 1000)}")? == .Int(0)
-    assert value("1${std.text.repeat(" AND 1", 1000)}")? == .Int(1)
-    assert value("NULL${std.text.repeat(" IS NULL", 999)}")? == .Int(0)
-    // `NOT LIKE` is two nodes for one operator.
-    assert value("NULL${std.text.repeat(" NOT LIKE 'a'", 1000)}")? == .Null
+    // What the parser allows at most: 500 operators with a left side, 200 levels of nesting.
+    let chain = std.text.repeat(" + 1", 500)
+    assert value("1$chain")? == .Int(501)
+    assert value("0${std.text.repeat(" OR 0", 500)}")? == .Int(0)
+    assert value("1${std.text.repeat(" AND 1", 500)}")? == .Int(1)
+    assert value("NULL${std.text.repeat(" IS NULL", 499)}")? == .Int(0)
     assert value("${std.text.repeat("NOT ", 199)}0")? == .Int(1)
     assert value("${std.text.repeat("- ", 198)}(1)")? == .Int(1)
     assert value("${std.text.repeat("1 + (", 199)}1${std.text.repeat(")", 199)}")? == .Int(200)
-    assert value("${std.text.repeat("NOT 1 = (", 99)}NULL${std.text.repeat(" NOT LIKE 'a'", 900)}${std.text.repeat(")", 99)}")? == .Null
     assert to_sql(parsed("1$chain")) == "1$chain"
+    // The deepest trees: a prefix operator costs a level but no operator, and a chain inside costs no level.
+    for deepest in [
+        "${std.text.repeat("NOT 1 = (", 99)}NULL${std.text.repeat(" NOT LIKE 'a'", 200)}${std.text.repeat(")", 99)}"
+        "${std.text.repeat("NOT ", 198)}(NULL${std.text.repeat(" NOT LIKE 'a'", 250)})"
+    ] {
+        assert value(deepest)? == .Null
+        assert to_sql(parsed(deepest)).starts_with("NOT ")
+    }
 }

@@ -46,9 +46,10 @@ namespace engine.parser
 /// How deep an expression may nest. Parsing recurses, so this keeps the stack bounded.
 priv const MAX_DEPTH: u64 = 200
 
-/// How many operators with a left side one expression may hold. A chain such as `a OR b OR c` nests
-/// to the left without any recursion here, but whatever walks the tree will recurse.
-priv const MAX_OPERATORS: u64 = 1000
+/// How many operators with a left side one expression may hold. `NOT LIKE` counts as two, since it makes
+/// two nodes. A chain such as `a OR b OR c` nests to the left without any recursion here, but whatever
+/// walks the tree will recurse.
+priv const MAX_OPERATORS: u64 = 500
 
 /// How many bytes of a token an error quotes.
 priv const MAX_QUOTED: u64 = 40
@@ -93,28 +94,6 @@ priv const UNSUPPORTED: [(str, str); 30] = [
     ("UNIQUE", "UNIQUE")
     ("USING", "USING")
     ("WITH", "WITH")
-]
-
-/// The level of `=`, `LIKE` and `IS NULL`. `NOT` takes an operand of this level.
-priv const EQUALITY: u64 = 3
-
-/// Every binary operator and its level. A higher level binds tighter.
-priv const OPERATORS: [(str, engine.ast.BinaryOp, u64); 15] = [
-    ("OR", .Or, 1)
-    ("AND", .And, 2)
-    ("=", .Eq, EQUALITY)
-    ("==", .Eq, EQUALITY)
-    ("!=", .Ne, EQUALITY)
-    ("<>", .Ne, EQUALITY)
-    ("<", .Lt, 4)
-    ("<=", .Le, 4)
-    (">", .Gt, 4)
-    (">=", .Ge, 4)
-    ("LIKE", .Like, EQUALITY)
-    ("+", .Add, 5)
-    ("-", .Sub, 5)
-    ("*", .Mul, 6)
-    ("/", .Div, 6)
 ]
 
 priv const AGGREGATES: [(str, engine.ast.AggregateFn); 5] = [
@@ -331,29 +310,32 @@ priv fn Parser.expr(mut p: Parser) -> engine.ast.Expr fails { ParseError } {
 priv fn Parser.operation(mut p: Parser, level: u64) -> engine.ast.Expr fails { ParseError } {
     let left = p.operand()?
     loop {
-        if level <= EQUALITY && p.at("IS") {
+        if level <= engine.ast.EQUALITY && p.at("IS") {
             p.step_operator()?
             let negated = p.eat("NOT")
             p.expect("NULL")?
-            if p.operator(EQUALITY + 1) is .Some(_) {
+            if p.operator(engine.ast.EQUALITY + 1) is .Some(_) {
                 fail p.refusal("IS with anything but NULL is not supported, put IS NULL in parentheses")
             }
             left = .IsNull { e: Box.new(move left), negated }
             continue
         }
-        let negated = level <= EQUALITY && p.eat("NOT")
-        if negated && !p.at("LIKE") { fail p.expected("LIKE") }
+        let negated = level <= engine.ast.EQUALITY && p.at("NOT")
+        if negated {
+            p.step_operator()?
+            if !p.at("LIKE") { fail p.expected("LIKE") }
+        }
         let i = p.operator(level) ?? return left
         p.step_operator()?
-        let right = p.operation(OPERATORS[i].2 + 1)?
-        left = .Binary { op: OPERATORS[i].1, l: Box.new(move left), r: Box.new(move right) }
+        let right = p.operation(engine.ast.OPERATORS[i].2 + 1)?
+        left = .Binary { op: engine.ast.OPERATORS[i].1, l: Box.new(move left), r: Box.new(move right) }
         if negated { left = .Unary { op: .Not, e: Box.new(move left) } }
     }
 }
 
-/// Where in [[OPERATORS]] the current token is, if its level is at least `level`.
+/// Where in [[engine.ast.OPERATORS]] the current token is, if its level is at least `level`.
 priv fn Parser.operator(p: Parser, level: u64) -> Option<u64> {
-    OPERATORS.find_index { o => o.2 >= level && p.at(o.0) }
+    engine.ast.OPERATORS.find_index { o => o.2 >= level && p.at(o.0) }
 }
 
 /// Steps past the current token as one more operator of the expression.
@@ -374,7 +356,7 @@ priv fn Parser.operand(mut p: Parser) -> engine.ast.Expr fails { ParseError } {
 
 priv fn Parser.operand_at_depth(mut p: Parser) -> engine.ast.Expr fails { ParseError } {
     p.refuse(["CASE", "DISTINCT", "EXISTS"])?
-    if p.eat("NOT") { return .Unary { op: .Not, e: Box.new(p.operation(EQUALITY)?) } }
+    if p.eat("NOT") { return .Unary { op: .Not, e: Box.new(p.operation(engine.ast.EQUALITY)?) } }
     let negative = p.eat("-")
     if p.at_integer() {
         // The lowest INTEGER has no positive twin, so the sign is read with the digits.

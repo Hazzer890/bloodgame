@@ -231,9 +231,8 @@ priv fn like(text: str, pattern: str) -> bool {
     true
 }
 
-/// How tightly the operators bind that are in no table. See [[operator]] for the others.
-priv const NOT_LEVEL: u64 = 3
-priv const EQUALITY_LEVEL: u64 = 4
+/// The levels of unary minus, and of whatever never needs parentheses. Both are above every level in
+/// [[engine.ast.OPERATORS]].
 priv const NEG_LEVEL: u64 = 8
 priv const ATOM_LEVEL: u64 = 9
 
@@ -250,7 +249,7 @@ priv fn push_sql(mut out: str, e: engine.ast.Expr) {
         .Column { table, name } => out.push(if table is .Some(t) { "$t.$name" } else { name })
         .Unary { op, e: operand } => {
             out.push(if op == .Not { "NOT " } else { "-" })
-            push_operand(mut out, operand.view(), if op == .Not { NOT_LEVEL } else { ATOM_LEVEL })
+            push_operand(mut out, operand.view(), if op == .Not { engine.ast.NOT } else { ATOM_LEVEL })
         }
         .Binary { op, l, r } => {
             let (symbol, level) = operator(op)
@@ -259,7 +258,7 @@ priv fn push_sql(mut out: str, e: engine.ast.Expr) {
             push_operand(mut out, r.view(), level + 1)
         }
         .IsNull { e: operand, negated } => {
-            push_operand(mut out, operand.view(), EQUALITY_LEVEL)
+            push_operand(mut out, operand.view(), engine.ast.EQUALITY)
             out.push(if negated { " IS NOT NULL" } else { " IS NULL" })
         }
         .Aggregate { f, arg } => {
@@ -280,9 +279,9 @@ priv fn push_sql(mut out: str, e: engine.ast.Expr) {
 priv fn push_operand(mut out: str, e: engine.ast.Expr, level: u64) {
     let own = match e {
         .Literal(_) | .Column { .. } | .Aggregate { .. } => ATOM_LEVEL
-        .Unary { op, .. } => if op == .Not { NOT_LEVEL } else { NEG_LEVEL }
+        .Unary { op, .. } => if op == .Not { engine.ast.NOT } else { NEG_LEVEL }
         .Binary { op, .. } => operator(op).1
-        .IsNull { .. } => EQUALITY_LEVEL
+        .IsNull { .. } => engine.ast.EQUALITY
     }
     if own < level { out.push("(") }
     push_sql(mut out, e)
@@ -298,21 +297,8 @@ priv fn push_literal(mut out: str, v: engine.value.Value) {
     }
 }
 
-/// How an operator is written and how tightly it binds.
+/// How an operator is written and its level, from [[engine.ast.OPERATORS]], which has them all.
 pub fn operator(op: engine.ast.BinaryOp) -> (str, u64) {
-    match op {
-        .Or => ("OR", 1)
-        .And => ("AND", 2)
-        .Eq => ("=", EQUALITY_LEVEL)
-        .Ne => ("<>", EQUALITY_LEVEL)
-        .Like => ("LIKE", EQUALITY_LEVEL)
-        .Lt => ("<", 5)
-        .Le => ("<=", 5)
-        .Gt => (">", 5)
-        .Ge => (">=", 5)
-        .Add => ("+", 6)
-        .Sub => ("-", 6)
-        .Mul => ("*", 7)
-        .Div => ("/", 7)
-    }
+    let at = engine.ast.OPERATORS.find_index({ o => o.1 == op }) ?? engine.ast.OPERATORS.len()
+    (engine.ast.OPERATORS[at].0, engine.ast.OPERATORS[at].2)
 }

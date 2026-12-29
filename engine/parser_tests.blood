@@ -405,7 +405,7 @@ test "unsupported syntax is named" {
 
 test "nesting is capped" {
     let last = MAX_DEPTH - 1
-    for (before, after) in [("(", ")"), ("NOT ", ""), ("- ", ""), ("COUNT(", ")"), ("1 + (", ")"), ("1 OR 1 AND 1 = 1 + 1 * (", ")")] {
+    for (before, after) in [("(", ")"), ("NOT ", ""), ("- ", ""), ("COUNT(", ")"), ("1 + (", ")"), ("1 = 1 * (", ")")] {
         assert parse("SELECT ${nested(before, "a", after, last)}")?.len() == 1
         for times in [MAX_DEPTH, 100_000] {
             assert refusal("SELECT ${nested(before, "a", after, times)}").ends_with("the expression is nested more than 200 deep")
@@ -417,13 +417,18 @@ test "nesting is capped" {
 test "a chain of operators is capped" {
     assert parse("SELECT a${std.text.repeat(" OR a", MAX_OPERATORS)}")?.len() == 1
     for times in [MAX_OPERATORS + 1, 100_000] {
-        assert refusal("SELECT a${std.text.repeat(" OR a", times)}") == "1:5010 the expression has more than 1000 operators"
+        assert refusal("SELECT a${std.text.repeat(" OR a", times)}") == "1:2510 the expression has more than 500 operators"
     }
-    assert refusal("SELECT a${std.text.repeat(" IS NULL", 100_000)}").ends_with("the expression has more than 1000 operators")
+    assert refusal("SELECT a${std.text.repeat(" IS NULL", 100_000)}").ends_with("the expression has more than 500 operators")
+    // `NOT LIKE` is two nodes of the tree, and counts as two.
+    let not_like = std.text.repeat(" NOT LIKE a", MAX_OPERATORS / 2)
+    assert parse("SELECT a$not_like")?.len() == 1
+    assert refusal("SELECT a$not_like NOT LIKE a").ends_with("the expression has more than 500 operators")
+    assert refusal("SELECT a$not_like + a").ends_with("the expression has more than 500 operators")
     // Each expression has its own count.
     let half = "a${std.text.repeat(" + a", MAX_OPERATORS / 2 + 1)}"
     assert parse("SELECT $half, $half")?.len() == 1
-    assert refusal("SELECT ($half) * ($half)").ends_with("the expression has more than 1000 operators")
+    assert refusal("SELECT ($half) * ($half)").ends_with("the expression has more than 500 operators")
 }
 
 test "any run of tokens parses or fails at a place in the text" (seed: u64) {

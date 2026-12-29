@@ -517,13 +517,13 @@ test "the deepest expressions can be run" {
     provide { engine.disk.Disk.Memory } {
         let (p, c) = open_shop()?
         c.create_index(mut p, "orders_customer", "orders", "customer")?
-        let either = "id = 1${std.text.repeat(" OR id = 2", 499)}"
+        let either = "id = 1${std.text.repeat(" OR id = 2", 249)}"
         assert_rows(c, mut p, [
             ("id FROM orders WHERE $either", "1 / 2")
-            ("id FROM orders WHERE customer = 1${std.text.repeat(" AND id < 9", 499)}", "1 / 2")
-            ("id${std.text.repeat(" + 1", 1000)} FROM orders WHERE id = 1", "1001")
-            ("id${std.text.repeat(" + 1", 1000)} FROM orders WHERE id = 1 GROUP BY id${std.text.repeat(" + 1", 1000)}", "1001")
-            ("SUM(id${std.text.repeat(" + 1", 1000)}) FROM orders WHERE id = 1", "1001")
+            ("id FROM orders WHERE customer = 1${std.text.repeat(" AND id < 9", 249)}", "1 / 2")
+            ("id${std.text.repeat(" + 1", 500)} FROM orders WHERE id = 1", "501")
+            ("id${std.text.repeat(" + 1", 500)} FROM orders WHERE id = 1 GROUP BY id${std.text.repeat(" + 1", 500)}", "501")
+            ("SUM(id${std.text.repeat(" + 1", 500)}) FROM orders WHERE id = 1", "501")
         ])?
     }
 }

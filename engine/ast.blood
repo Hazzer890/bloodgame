@@ -84,5 +84,31 @@ pub enum UnaryOp { Neg, Not }
 @derive(Copy, Eq, Show)
 pub enum BinaryOp { Add, Sub, Mul, Div, Eq, Ne, Lt, Le, Gt, Ge, And, Or, Like }
 
+/// The level of `NOT`, on the scale of [[OPERATORS]].
+pub const NOT: u64 = 3
+
+/// The level of `=`, `LIKE` and `IS NULL`.
+pub const EQUALITY: u64 = 4
+
+/// How each binary operator is written, and its level. A higher level binds tighter. Where an operator
+/// has two spellings, the usual one comes first.
+pub const OPERATORS: [(str, BinaryOp, u64); 15] = [
+    ("OR", .Or, 1)
+    ("AND", .And, 2)
+    ("=", .Eq, EQUALITY)
+    ("==", .Eq, EQUALITY)
+    ("<>", .Ne, EQUALITY)
+    ("!=", .Ne, EQUALITY)
+    ("LIKE", .Like, EQUALITY)
+    ("<", .Lt, 5)
+    ("<=", .Le, 5)
+    (">", .Gt, 5)
+    (">=", .Ge, 5)
+    ("+", .Add, 6)
+    ("-", .Sub, 6)
+    ("*", .Mul, 7)
+    ("/", .Div, 7)
+]
+
 @derive(Copy, Eq, Show)
 pub enum AggregateFn { Count, Sum, Min, Max, Avg }
