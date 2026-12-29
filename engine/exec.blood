@@ -19,41 +19,41 @@ pub struct Rows {
 /// Walks the tables of a plan as nested loops, the last table innermost.
 priv struct Source {
     /// The values of the tables that have a reader. The rest of the row is not read yet.
-    row: Vec<engine.value.Value> = []
+    priv row: Vec<engine.value.Value> = []
     /// The row id in the innermost table.
-    row_id: i64 = 0
+    priv row_id: i64 = 0
     /// One per table, down to the innermost that has been reached.
-    readers: Vec<Reader> = []
-    is_started: bool = false
-    key: std.bytes.Bytes = std.bytes.Bytes.new()
-    data: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv readers: Vec<Reader> = []
+    priv is_started: bool = false
+    priv key: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv data: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
 /// A place in one table.
 priv struct Reader {
-    cursor: engine.btree.Cursor
+    priv cursor: engine.btree.Cursor
     /// The index that `cursor` walks, or `.None` if it walks the table itself.
-    index: Option<engine.btree.Tree>
+    priv index: Option<engine.btree.Tree>
 }
 
 /// The rows seen so far that belong together.
 priv struct Group {
     /// The first of them. It speaks for all, since a plan reads only what they have in common.
-    row: Vec<engine.value.Value>
-    totals: Vec<Total>
+    priv row: Vec<engine.value.Value>
+    priv totals: Vec<Total>
 }
 
 /// An aggregate that is part way through its rows.
 priv struct Total {
     /// How many values were not `Null`.
-    count: u64 = 0
-    value: engine.value.Value
+    priv count: u64 = 0
+    priv value: engine.value.Value
 }
 
 /// A row of the result, with what it is sorted by.
 priv struct Found {
-    sort_key: Vec<engine.value.Value>
-    values: Vec<engine.value.Value>
+    priv sort_key: Vec<engine.value.Value>
+    priv values: Vec<engine.value.Value>
 }
 
 /// Runs a `SELECT`. It only reads, in a transaction or outside one. Without `ORDER BY`, rows come in the

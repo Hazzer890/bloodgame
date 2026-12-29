@@ -65,9 +65,9 @@ pub struct Catalog { pub tables: Vec<Table> }
 
 /// What a row puts into one tree, either its table's or an index's.
 priv struct Entry {
-    tree: engine.btree.Tree
-    key: std.bytes.Bytes
-    value: std.bytes.Bytes
+    priv tree: engine.btree.Tree
+    priv key: std.bytes.Bytes
+    priv value: std.bytes.Bytes
 }
 
 /// Why a catalog call failed.

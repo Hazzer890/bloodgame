@@ -111,12 +111,12 @@ pub struct Error {
 /// The text, and the one token that the next rule looks at.
 @derive(Copy)
 priv struct Parser {
-    sql: view str
-    token: engine.lexer.Token
+    priv sql: view str
+    priv token: engine.lexer.Token
     /// How many operands enclose the current one.
-    depth: u64 = 0
+    priv depth: u64 = 0
     /// Operators with a left side so far in the outermost expression.
-    operators: u64 = 0
+    priv operators: u64 = 0
 }
 
 /// Parses a script: zero or more statements separated by `;`.

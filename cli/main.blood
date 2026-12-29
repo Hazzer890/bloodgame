@@ -145,12 +145,12 @@ priv enum State { Blank, Open, Complete }
 
 /// Lines of SQL that wait for the `;` that ends their last statement.
 priv struct Pending {
-    sql: str = ""
+    priv sql: str = ""
     /// How many lines of the input came before `sql`.
-    lines_before: u64 = 0
-    state: State = .Blank
+    priv lines_before: u64 = 0
+    priv state: State = .Blank
     /// Where the next token starts, so that no line is read twice.
-    scanned: u64 = 0
+    priv scanned: u64 = 0
 }
 
 /// Adds a line. A `;` in a string or a comment is not a token of its own, so it completes nothing.
