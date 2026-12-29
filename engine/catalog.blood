@@ -63,11 +63,18 @@ pub struct Index {
 /// [[Catalog.load]].
 pub struct Catalog { pub tables: Vec<Table> }
 
+/// What a row puts into one tree, either its table's or an index's.
+priv struct Entry {
+    tree: engine.btree.Tree
+    key: std.bytes.Bytes
+    value: std.bytes.Bytes
+}
+
 /// Why a catalog call failed.
 @derive(Show)
 pub enum SchemaError {
-    /// A tree refused, or the stored schema is damaged. A row or index entry that does not fit in a
-    /// page is `TreeError.TooLarge`.
+    /// A tree refused, or the stored schema is damaged. Indexing a value that is too long for an index
+    /// entry is `TreeError.TooLarge`.
     Tree(engine.btree.TreeError)
     TableExists { name: str }
     NoSuchTable { name: str }
@@ -76,6 +83,8 @@ pub enum SchemaError {
     NoSuchColumn { name: str }
     /// The columns cannot make a table.
     BadSchema { why: str }
+    /// The row, or its entry in an index, is over [[engine.btree.MAX_ENTRY]] bytes, key and value together.
+    TooLarge { table: str, bytes: u64, max: u64 }
     /// The row has more or fewer values than the table has columns.
     ColumnCount { table: str, want: u64, got: u64 }
     TypeMismatch { column: str, want: engine.value.ColumnType }
@@ -181,11 +190,12 @@ pub fn Catalog.insert_row(c: Catalog, mut p: engine.pager.Pager, table: str, mov
     let key = t.primary_key()
     let id = if key is .Some(at) && fitted[at] is .Int(id) { id } else { t.next_row_id(mut p)? }
     if key is .Some(at) { fitted[at] = .Int(id) }
-    t.tree.insert(mut p, engine.btree.encode_row_id(id), encoded(fitted)) catch {
+    let entries = t.entries(id, fitted)?
+    insert_entries(mut p, entries[..1]) catch {
         engine.btree.TreeError.Duplicate => fail .DuplicateKey { table: t.name.clone(), row_id: id }
         e => fail .Tree(e)
     }
-    t.add_to_indexes(mut p, id, fitted) catch { e => fail .Tree(e) }
+    insert_entries(mut p, entries[1..]) catch { e => fail .Tree(e) }
     id
 }
 
@@ -196,11 +206,9 @@ pub fn Catalog.update_row(c: Catalog, mut p: engine.pager.Pager, table: str, row
     if t.primary_key() is .Some(at) && fitted[at] != .Int(row_id) {
         fail .PrimaryKeyChanged { table: t.name.clone(), row_id }
     }
+    let entries = t.entries(row_id, fitted)?
     t.remove_row(mut p, row_id)?
-    try {
-        t.tree.insert(mut p, engine.btree.encode_row_id(row_id), encoded(fitted))?
-        t.add_to_indexes(mut p, row_id, fitted)?
-    } catch { e => fail .Tree(e) }
+    insert_entries(mut p, entries) catch { e => fail .Tree(e) }
 }
 
 /// Removes the row `row_id` from a table and its indexes.
@@ -261,8 +269,22 @@ pub fn Table.decode_row(t: Table, data: [u8]) -> Vec<engine.value.Value> fails {
     row
 }
 
-priv fn Table.add_to_indexes(t: Table, mut p: engine.pager.Pager, id: i64, row: [engine.value.Value]) needs { engine.disk.Disk } fails { engine.btree.TreeError } {
-    for index in t.indexes { index.tree.insert(mut p, encoded([row[index.column].clone(), .Int(id)]), b"")? }
+/// What row `id` puts into each tree, its table's first. Fails `TooLarge` here, since a tree would only
+/// refuse an entry once the others have changed.
+priv fn Table.entries(t: Table, id: i64, row: [engine.value.Value]) -> Vec<Entry> fails { SchemaError } {
+    let entries: Vec<Entry> = [Entry { tree: t.tree, key: std.bytes.Bytes.from_vec(engine.btree.encode_row_id(id).to_vec()), value: encoded(row) }]
+    for index in t.indexes {
+        entries.push(Entry { tree: index.tree, key: encoded([row[index.column].clone(), .Int(id)]), value: std.bytes.Bytes.new() })
+    }
+    for entry in entries {
+        let bytes = entry.key.len() + entry.value.len()
+        if bytes > engine.btree.MAX_ENTRY { fail .TooLarge { table: t.name.clone(), bytes, max: engine.btree.MAX_ENTRY } }
+    }
+    entries
+}
+
+priv fn insert_entries(mut p: engine.pager.Pager, entries: [Entry]) needs { engine.disk.Disk } fails { engine.btree.TreeError } {
+    for entry in entries { entry.tree.insert(mut p, entry.key, entry.value)? }
 }
 
 /// Takes a row out of the table and its indexes.

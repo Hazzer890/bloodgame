@@ -369,30 +369,29 @@ test "Null sorts first in an index" {
     }
 }
 
-test "a row too large for a page fails TooLarge" {
+test "a row or index entry over MAX_ENTRY fails TooLarge and changes nothing" {
     provide { engine.disk.Disk.Memory } {
         let (p, c) = new_catalog()?
         create_notes(mut c, mut p)?
         c.create_index(mut p, "by_body", "notes", "body")?
         let _ = c.insert_row(mut p, "notes", [.Text("kept")])?
-        p.commit()?
 
-        // An index entry is one byte longer than the row, so 995 fits the table and fails half-way.
+        // An index entry is one byte longer than its row, so 995 fits the table but not the index.
         for len in [995u64, 5000] {
-            p.begin()?
-            assert (try c.insert_row(mut p, "notes", [.Text("x".repeat(len))])) is .Err(.Tree(.TooLarge { .. }))
-            p.rollback()?
-            c = Catalog.load(mut p)?
-            p.begin()?
-            assert (try c.update_row(mut p, "notes", 1, [.Text("x".repeat(len))])) is .Err(.Tree(.TooLarge { .. }))
-            p.rollback()?
-            c = Catalog.load(mut p)?
+            let row: Vec<engine.value.Value> = [.Text("x".repeat(len))]
+            assert (try c.insert_row(mut p, "notes", row.clone())) is .Err(.TooLarge { max: 1012, .. })
+            assert (try c.update_row(mut p, "notes", 1, row.clone())) is .Err(.TooLarge { max: 1012, .. })
             assert rows(c, mut p, "notes")? == [[.Int(1), .Text("kept")]]
             assert_indexed(c, mut p, "notes")?
         }
-        p.begin()?
-        let _ = c.insert_row(mut p, "notes", [.Text("x".repeat(994))])?
+
+        // The largest that fits.
+        c.update_row(mut p, "notes", 1, [.Text("x".repeat(994))])?
+        assert c.insert_row(mut p, "notes", [.Text("y".repeat(994))])? == 2
         assert_indexed(c, mut p, "notes")?
+        c.drop_index(mut p, "by_body")?
+        assert c.insert_row(mut p, "notes", [.Text("z".repeat(995))])? == 3
+        assert (try c.insert_row(mut p, "notes", [.Text("z".repeat(996))])) is .Err(.TooLarge { bytes: 1013, .. })
     }
 }
 
