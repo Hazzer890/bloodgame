@@ -13,6 +13,17 @@ priv fn contents(file: File) -> Vec<u8> needs { Disk } fails { Error } {
     read(file, 0, Disk.size(file)?)?
 }
 
+/// Checks that every operation on `file` fails, but for `close`, which does nothing.
+priv fn assert_refused(file: File) needs { Disk } {
+    let into = std.bytes.Bytes.new()
+    Disk.close(file)
+    assert (try Disk.read_at(file, 0, 1, mut into)) is .Err(.Io { .. })
+    assert (try Disk.write_at(file, 0, b"A")) is .Err(.Io { .. })
+    assert (try Disk.sync(file)) is .Err(.Io { .. })
+    assert (try Disk.size(file)) is .Err(.Io { .. })
+    assert (try Disk.truncate(file, 0)) is .Err(.Io { .. })
+}
+
 test "Memory: write then read round-trips" {
     provide { Disk.Memory } {
         let file = Disk.open("a.db", true)?
@@ -82,6 +93,16 @@ test "Memory: fail_after(2) fails the second write" {
         MemoryControl.fail_after(0)
         Disk.sync(file)?
     }
+}
+
+test "Memory: a File from another layer fails" {
+    let file = provide { Disk.Memory } { Disk.open("a.db", true)? }
+    provide { Disk.Memory } { assert_refused(file) }
+}
+
+test "Live: a File from another layer fails" {
+    let file = provide { Disk.Memory } { Disk.open("a.db", true)? }
+    provide { std.sys.Host, Disk.Live } { assert_refused(file) }
 }
 
 test "Live: round-trips through a TempDir" {

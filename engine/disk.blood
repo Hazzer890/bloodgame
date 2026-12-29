@@ -19,6 +19,9 @@
 namespace engine.disk
 
 /// An open file. A plain id, so it can be copied freely. The layer that opened it owns the rest.
+///
+/// Use it only inside the `provide` that opened it. Another layer fails with `Error.Io` if none of
+/// its own open files has this id. If one does, it uses that file, since it cannot tell the two apart.
 @derive(Copy, Eq)
 pub struct File { priv id: u64 }
 
@@ -48,17 +51,25 @@ pub service Disk {
     fn size(file: File) -> u64 fails { Error }
     /// Cuts the file to `len` bytes, or extends it with zeros.
     fn truncate(file: File, len: u64) fails { Error }
-    /// Closes the file and drops its lock. Later calls on `file` fail.
+    /// Closes the file and drops its lock. Later calls on `file` fail. Does nothing if it is not open.
     fn close(file: File)
 }
 
-/// Lends what an open-file table holds for a `File`, or fails if it was closed or lost in a crash.
-priv fn opened<T: ?Discard>(slot: Option<T>) -> view T fails { Error } {
+/// Lends what an open-file table holds for `file`. Fails if it was closed, lost in a crash or never opened
+/// here.
+priv fn opened<T: ?Discard>(slots: [Option<T>], file: File) -> view T fails { Error } {
+    if file.id >= slots.len() { fail not_open() }
+    lend(slots[file.id])?
+}
+
+priv fn lend<T: ?Discard>(slot: Option<T>) -> view T fails { Error } {
     match slot {
         .Some(entry) => entry
-        .None => fail .Io { path: "", detail: "file is not open" }
+        .None => fail not_open()
     }
 }
+
+priv fn not_open() -> Error { .Io { path: "", detail: "file is not open" } }
 
 /// Test control for `Disk.Memory`, provided by the same layer.
 pub service MemoryControl {
@@ -105,7 +116,7 @@ pub layer Disk.Memory: Disk, MemoryControl {
     }
     fn read_at(file: File, offset: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { Error } {
         Shared.with_mutex(state) { mut s =>
-            let bytes = s.files[opened(s.open[file.id])?].current.view_of()
+            let bytes = s.files[opened(s.open, file)?].current.view_of()
             let from = std.num.min(offset, bytes.len())
             let count = std.num.min(len, bytes.len() - from)
             into.push_bytes(bytes[from..from + count])
@@ -114,7 +125,7 @@ pub layer Disk.Memory: Disk, MemoryControl {
     }
     fn write_at(file: File, offset: u64, data: [u8]) fails { Error } {
         Shared.with_mutex(state) { mut s =>
-            let at = opened(s.open[file.id])?
+            let at = opened(s.open, file)?
             s.count_down(at)?
             let end = offset + data.len()
             if end > s.files[at].current.len() { s.files[at].current.resize(end, 0) }
@@ -124,22 +135,22 @@ pub layer Disk.Memory: Disk, MemoryControl {
     }
     fn sync(file: File) fails { Error } {
         Shared.with_mutex(state) { mut s =>
-            let at = opened(s.open[file.id])?
+            let at = opened(s.open, file)?
             s.count_down(at)?
             s.files[at].durable = s.files[at].current.clone()
         }
     }
     fn size(file: File) -> u64 fails { Error } {
-        Shared.with_mutex(state) { mut s => s.files[opened(s.open[file.id])?].current.len() }
+        Shared.with_mutex(state) { mut s => s.files[opened(s.open, file)?].current.len() }
     }
     fn truncate(file: File, len: u64) fails { Error } {
         Shared.with_mutex(state) { mut s =>
-            let at = opened(s.open[file.id])?
+            let at = opened(s.open, file)?
             s.files[at].current.resize(len, 0)
         }
     }
     fn close(file: File) {
-        Shared.with_mutex(state) { mut s => s.open[file.id] = .None }
+        Shared.with_mutex(state) { mut s => if file.id < s.open.len() { s.open[file.id] = .None } }
     }
     fn crash() {
         Shared.with_mutex(state) { mut s =>

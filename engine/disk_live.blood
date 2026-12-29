@@ -21,36 +21,38 @@ pub layer Disk.Live: Disk needs { std.sys.Fs } {
     }
     fn read_at(file: File, offset: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { Error } {
         Shared.with_mutex(files) { mut open =>
-            let host = opened(open[file.id])?
+            let host = opened(open, file)?
             std.sys.Fs.read_at(host.fd, offset, len, mut into) catch { e => fail disk_error(e, host.path) }
         }
     }
     fn write_at(file: File, offset: u64, data: [u8]) fails { Error } {
         Shared.with_mutex(files) { mut open =>
-            let host = opened(open[file.id])?
+            let host = opened(open, file)?
             let _ = std.sys.Fs.write_at(host.fd, offset, data) catch { e => fail disk_error(e, host.path) }
         }
     }
     fn sync(file: File) fails { Error } {
         Shared.with_mutex(files) { mut open =>
-            let host = opened(open[file.id])?
+            let host = opened(open, file)?
             std.sys.Fs.sync(host.fd, .Stable) catch { e => fail disk_error(e, host.path) }
         }
     }
     fn size(file: File) -> u64 fails { Error } {
         Shared.with_mutex(files) { mut open =>
-            let host = opened(open[file.id])?
+            let host = opened(open, file)?
             std.sys.Fs.size(host.fd) catch { e => fail disk_error(e, host.path) }
         }
     }
     fn truncate(file: File, len: u64) fails { Error } {
         Shared.with_mutex(files) { mut open =>
-            let host = opened(open[file.id])?
+            let host = opened(open, file)?
             std.sys.Fs.truncate(host.fd, len) catch { e => fail disk_error(e, host.path) }
         }
     }
     fn close(file: File) {
-        Shared.with_mutex(files) { mut open => close_host(std.mem.replace(mut open[file.id], .None)) }
+        Shared.with_mutex(files) { mut open =>
+            if file.id < open.len_linear() { close_host(std.mem.replace(mut open[file.id], .None)) }
+        }
     }
 }
 
