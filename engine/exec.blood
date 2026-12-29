@@ -11,7 +11,8 @@ namespace engine.exec
 /// Why a statement could not run.
 @derive(Show)
 pub enum ExecError {
-    /// The schema has no such table, or the database could not be read.
+    /// The catalog refused: there is no such table, a row breaks a constraint or does not fit its table,
+    /// or the database could not be read. [[engine.database]] reports the last of these as `Storage`.
     Schema(engine.catalog.SchemaError)
     /// Written as in the query, so with the table if the query gave one.
     NoSuchColumn { name: str }
@@ -122,7 +123,8 @@ pub fn insert(c: engine.catalog.Catalog, mut p: engine.pager.Pager, table: str, 
 /// Runs an `UPDATE` and returns how many rows matched, whether or not their values changed.
 ///
 /// Rows with a new primary key are all taken out before any is put back. So `id = id + 1` works on
-/// neighbouring rows, and only a key that is still taken at the end fails `DuplicateKey`.
+/// neighbouring rows, and only a key that is still taken at the end fails `DuplicateKey`. A primary key set
+/// to `NULL` fails `NotNull`, unlike in an `INSERT`, where it asks for the next row id.
 pub fn update(c: engine.catalog.Catalog, mut p: engine.pager.Pager, table: str, sets: [engine.ast.Assignment], filter: Option<engine.ast.Expr>) -> u64 needs { engine.disk.Disk } fails { ExecError } {
     let plan = engine.plan.build_update(c, table, sets, filter)?
     let changed: Vec<(i64, Vec<engine.value.Value>)> = []

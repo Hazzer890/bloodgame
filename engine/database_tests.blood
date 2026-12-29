@@ -7,10 +7,13 @@ priv const BOOKS: str = """
     INSERT INTO books VALUES (1, 'Emma', 1815, 5), (2, 'Dracula', 1897, 7.5), (3, 'Ulysses', 1922, NULL), (4, 'Kim', NULL, 4);
     CREATE TABLE notes (body TEXT, stars INTEGER);
     CREATE INDEX notes_stars ON notes (stars);
-    INSERT INTO notes VALUES ('good', 5), ('bad', 1), ('fine', 3)
+    INSERT INTO notes VALUES ('good', 5), ('bad', 1), ('fine', 3);
+    CREATE TABLE pairs (a TEXT, b TEXT);
+    INSERT INTO pairs VALUES ('a', 'short'), ('a', '${"x".repeat(600)}')
     """
 
-/// Two tables with rows and indexes. `notes` has a hidden row id.
+/// Three tables with rows, two of them with indexes. `notes` and `pairs` have a hidden row id. In `pairs`
+/// a second copy of the last text would make its row too large.
 priv fn open_books() -> Database needs { engine.disk.Disk } fails { Error } {
     let db = Database.open("a.db")?
     let _ = db.run(BOOKS)?
@@ -83,6 +86,17 @@ priv layer FailingSync(from: u64, to: u64): engine.disk.Disk needs { engine.disk
         engine.disk.Disk.sync(file)?
     }
     ..
+}
+
+// The body of the example in the docs of this module.
+test "the example runs" {
+    provide { engine.disk.Disk.Memory } {
+        let db = engine.database.Database.open("shop.db")?
+        let _ = db.run("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO items (name) VALUES ('tea')")?
+        let outcomes = db.run("SELECT id, name FROM items")?
+        assert outcomes == [.Rows(engine.exec.Rows { columns: ["id", "name"], rows: [[.Int(1), .Text("tea")]] })]
+        db.close()?
+    }
 }
 
 test "create, insert, select" {
@@ -306,7 +320,9 @@ test "a close that fails loses nothing" {
 }
 
 /// Statements that fail, some only after they have changed rows, on [[open_books]].
-priv const FAILING: [str; 19] = [
+priv const FAILING: [str; 21] = [
+    "INSERT INTO books (title) VALUES ('a'), ('${"x".repeat(2000)}')"
+    "UPDATE pairs SET a = b"
     "INSERT INTO books VALUES (8, 'a', 1, 1), (9, 'b', 1, 1), (10, NULL, 1, 1)"
     "INSERT INTO books VALUES (8, 'a', 1, 1), (1, 'b', 1, 1)"
     "INSERT INTO notes VALUES ('a', 1), ('b', 'c')"
@@ -371,6 +387,7 @@ test "a schema change that fails half-way is undone" {
             assert answer(mut db, "CREATE INDEX i ON notes (body); DROP INDEX i")? == "done; done"
         }
         assert (try db.run("INSERT INTO wide VALUES ('${"x".repeat(996)}')")) is .Err(.Exec(.Schema(.TooLarge { .. })))
+        assert (try db.run("UPDATE pairs SET a = b")) is .Err(.Exec(.Schema(.TooLarge { table: "pairs", .. })))
     }
 }
 
@@ -492,13 +509,13 @@ test "nothing runs until a failed rollback has worked" {
         let setup = open_books()?
         let before = dump(mut setup)?
         setup.close()?
-        // Opening syncs once. The sync of the commit fails, then two tries to take it out of the log again, and then the try
-        // that the next statement makes.
+        // Opening syncs once. The sync of the commit fails, then two tries to take it out of the log
+        // again, and then the try that the next statement makes.
         provide { FailingSync(1, 5) } {
             let db = Database.open("a.db")?
             assert (try db.run("DELETE FROM books")) is .Err(.Storage(.Disk(_)))
             assert !db.in_transaction()
-            assert (try db.run("SELECT * FROM books")) is .Err(.Storage(.Disk(_)))
+            assert (try db.run("SELECT * FROM books")) is .Err(.NotRun(.Disk(_)))
             // Now the disk works again.
             assert_answers(mut db, [("SELECT COUNT(*) FROM books", "4")])?
             assert dump(mut db)? == before
@@ -507,6 +524,25 @@ test "nothing runs until a failed rollback has worked" {
         engine.disk.MemoryControl.crash()
         let again = Database.open("a.db")?
         assert_answers(mut again, [("SELECT COUNT(*) FROM notes; SELECT COUNT(*) FROM books", "0; 4")])?
+    }
+}
+
+test "a transaction goes on after the worst failure of its COMMIT" {
+    provide { engine.disk.Disk.Memory } {
+        let setup = open_books()?
+        let before = dump(mut setup)?
+        setup.close()?
+        // Opening syncs once. The sync of the commit fails, and so does taking it out of the log again.
+        provide { FailingSync(1, 3) } {
+            let db = Database.open("a.db")?
+            assert (try db.run("BEGIN; DELETE FROM notes; COMMIT")) is .Err(.Storage(.Disk(_)))
+            assert db.in_transaction()
+            assert_answers(mut db, [("INSERT INTO notes VALUES ('new', 1); SELECT * FROM notes; ROLLBACK", "1 rows; new|1; done")])?
+            assert dump(mut db)? == before
+        }
+        engine.disk.MemoryControl.crash()
+        let again = Database.open("a.db")?
+        assert dump(mut again)? == before
     }
 }
 

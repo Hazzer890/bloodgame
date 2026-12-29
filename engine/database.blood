@@ -1,12 +1,13 @@
 /// A small SQL database that keeps its data in one file and survives power loss.
 ///
 /// ```blood
-/// let db = engine.database.Database.open("shop.db")?
-/// let _ = db.run("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO items (name) VALUES ('tea')")?
-/// for outcome in db.run("SELECT name FROM items")? {
-///     if outcome is .Rows(found) { dbg(found.rows) }
+/// provide { std.sys.Host, engine.disk.Disk.Live } {
+///     let db = engine.database.Database.open("shop.db")?
+///     let _ = db.run("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO items (name) VALUES ('tea')")?
+///     let outcomes = db.run("SELECT id, name FROM items")?
+///     assert outcomes == [.Rows(engine.exec.Rows { columns: ["id", "name"], rows: [[.Int(1), .Text("tea")]] })]
+///     db.close()?
 /// }
-/// db.close()?
 /// ```
 ///
 /// The engine is a stack of layers, and each only knows those below it:
@@ -29,6 +30,9 @@ pub enum Error {
     Exec(engine.exec.ExecError)
     /// The disk refused, or the file is damaged or no database. This is never inside `Exec`.
     Storage(engine.pager.PagerError)
+    /// The statement was not tried, since the disk still refuses to undo an earlier one (see
+    /// [[Database.run_statement]]). This holds why.
+    NotRun(engine.pager.PagerError)
     /// `BEGIN` inside a transaction, or `COMMIT` or `ROLLBACK` outside one.
     Transaction { why: str }
 }
@@ -72,7 +76,8 @@ pub fn Database.open_with(path: str, options: engine.pager.Options) -> Database 
 }
 
 /// Closes the database, and rolls back a transaction that is still open. On failure it is closed all the
-/// same, and nothing that was committed is lost.
+/// same, and nothing that was committed is lost. But if a commit had failed as well, the next
+/// [[Database.open]] may find it applied.
 pub fn Database.close(move db: Database) needs { engine.disk.Disk } fails { Error } {
     let Database { pager, .. } = move db
     pager.close() catch { e => fail .Storage(e) }
@@ -102,12 +107,18 @@ pub fn Database.run(mut db: Database, sql: str) -> Vec<Outcome> needs { engine.d
 /// transaction stays open with those of the statements before it. That goes for `COMMIT` too, which can be
 /// tried again.
 ///
-/// If the disk fails so badly that a change cannot be undone, every later statement first tries again to
-/// undo it, and fails with `Storage` until that works. Should the program stop before then, the next
-/// [[Database.open]] may find the change committed.
+/// If the disk fails so badly that a change outside a transaction cannot be undone, or that the schema
+/// cannot be read again after a failure or a `ROLLBACK`, every later statement first tries that again. Until
+/// it works, they fail with `NotRun`.
+///
+/// Should the program stop after a commit has failed and before it is undone or retried, the next
+/// [[Database.open]] may find it applied.
 pub fn Database.run_statement(mut db: Database, s: engine.ast.Statement) -> Outcome needs { engine.disk.Disk } fails { Error } {
     if db.is_stale {
-        db.restore()?
+        db.restore() catch {
+            Error.Storage(cause) => fail .NotRun(cause)
+            e => fail e
+        }
         db.is_stale = false
     }
     if db.in_transaction { db.pager.mark() }
