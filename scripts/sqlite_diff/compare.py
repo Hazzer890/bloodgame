@@ -284,7 +284,8 @@ def main():
         run = subprocess.run([engine], input="\n".join(script), capture_output=True, text=True)
     answers = run.stdout.split("\n")[:-1]
     if run.returncode or len(answers) != len(script):
-        sys.exit("the engine stopped at: %s\n%s" % (script[len(answers)], run.stderr))
+        place = "at: " + script[len(answers)] if len(answers) < len(script) else "after the last line"
+        sys.exit("the engine stopped with status %d %s\n%s" % (run.returncode, place, run.stderr))
     for statement, answer in zip(script, answers):
         if not statement.startswith("SELECT") and answer != "ok":
             sys.exit("%s\n  %s" % (statement, answer))
@@ -295,7 +296,7 @@ def main():
     for statement in setup:
         db.execute(statement)
 
-    bad = matched = with_rows = overflowed = 0
+    bad = matched = with_rows = overflowed = one_sided = 0
     scanned = answers[len(setup):][:count]
     searched = answers[-count:]
     for query, without, with_index in zip(queries, scanned, searched):
@@ -322,14 +323,19 @@ def main():
             else:
                 matched += 1
                 with_rows += bool(want)
-        # A sum may add rows in another order, but nothing else may start to fail with an index.
-        if with_index == "overflow" != without and "SUM" not in query.sql():
-            problems.append("fails only with indexes")
+        if (without == "overflow") != (with_index == "overflow"):
+            # An index may skip the row that overflows. Only a sum, which then adds in another order, may
+            # start to fail.
+            if with_index == "overflow" and "SUM" not in query.sql():
+                problems.append("overflows only with indexes")
+            else:
+                one_sided += 1
         if problems:
             bad += 1
             print(query.sql(), *problems, sep="\n  ")
     print("seed %d: %d queries, %d answers matched (%d with rows), %d overflows, %d queries differ"
           % (seed, count, matched, with_rows, overflowed, bad))
+    print("%d queries overflowed in only one of the two runs (allowed)" % one_sided)
     sys.exit(1 if bad else 0)
 
 
