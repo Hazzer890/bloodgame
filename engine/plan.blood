@@ -33,6 +33,8 @@ pub struct Step {
 
 /// Finding rows by a comparison that the order of a tree answers: `column op key`.
 pub struct Search {
+    /// The position in `Table.columns` of the column that is compared.
+    pub column: u64
     /// `.None` searches the table itself, by its primary key.
     pub index: Option<engine.catalog.Index>
     /// One of `= < <= > >=`.
@@ -123,8 +125,8 @@ pub fn build(c: engine.catalog.Catalog, s: engine.ast.Select) -> Plan fails { en
 ///
 /// Tables are in the order the query names them, and each is read once for every row of those above
 /// it. Names are written as in the schema, never as aliases, and `?` stands for the value searched for.
-/// If the constant is on the left, the comparison is turned around: `3 < a` gives `a > ?`. A search whose
-/// value cannot be computed for some row falls back to a scan while the query runs.
+/// If the constant is on the left, the comparison is turned around: `3 < a` gives `a > ?`. While the
+/// query runs, a search falls back to a scan if its value cannot be computed or compared with the column.
 ///
 /// `FILTER` is there if `WHERE` has a term that the search of the first table does not cover, `GROUP`
 /// if there is a `GROUP BY` or an aggregate, `SORT` if there is an `ORDER BY`, and `LIMIT` if a limit or
@@ -149,7 +151,7 @@ priv fn Step.describe(s: Step) -> str {
     let op = engine.eval.operator(search.op).0
     match search.index {
         .None => "SEARCH $table USING PRIMARY KEY ($op ?)"
-        .Some(index) => "SEARCH $table USING INDEX ${index.name} (${s.table.columns[index.column].name} $op ?)"
+        .Some(index) => "SEARCH $table USING INDEX ${index.name} (${s.table.columns[search.column].name} $op ?)"
     }
 }
 
@@ -198,9 +200,9 @@ priv fn Step.search_on(s: Step, column: engine.eval.Expr, op: engine.ast.BinaryO
     let .Slot(slot) = column else { return .None }
     if slot < s.start || !key.is_built_from({ part => part is .Slot(i) && i < s.start }) { return .None }
     let at = slot - s.start
-    if s.table.primary_key() == .Some(at) { return .Some(Search { index: .None, op, key: key.clone() }) }
+    if s.table.primary_key() == .Some(at) { return .Some(Search { column: at, index: .None, op, key: key.clone() }) }
     let i = s.table.indexes.find_index({ index => index.column == at }) ?? return .None
-    .Some(Search { index: .Some(s.table.indexes[i].clone()), op, key: key.clone() })
+    .Some(Search { column: at, index: .Some(s.table.indexes[i].clone()), op, key: key.clone() })
 }
 
 /// The lower the better.

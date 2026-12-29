@@ -78,7 +78,6 @@ test "comparison" {
         ("3 > 2", .Int(1))
         ("'a' = 'A'", .Int(0))
         ("'B' < 'a'", .Int(1))
-        ("9 < '1'", .Int(1))
         ("NULL = NULL", .Null)
         ("NULL <> 1", .Null)
         ("'a' > NULL", .Null)
@@ -87,6 +86,15 @@ test "comparison" {
         ("0 IS NOT NULL", .Int(1))
         ("NULL IS NOT NULL", .Int(0))
     ])?
+}
+
+test "text cannot be compared with a number" {
+    for op in ["=", "==", "!=", "<>", "<", "<=", ">", ">="] {
+        for (l, r) in [("'3'", "3"), ("3", "'3'"), ("'a'", "2.5"), ("2.5", "''")] {
+            assert (try value("$l $op $r")) is .Err(engine.exec.ExecError.Misuse("cannot compare TEXT with a number"))
+        }
+        assert_values([("NULL $op 'a'", .Null), ("'a' $op NULL", .Null), ("NULL $op 1", .Null), ("1 $op NULL", .Null)])?
+    }
 }
 
 test "three-valued logic" {

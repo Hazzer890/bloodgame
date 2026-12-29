@@ -110,21 +110,31 @@ pub fn Expr.is_built_from(e: Expr, is_given: Expr -> bool) -> bool {
 
 /// Applies a binary operator to two values.
 pub fn combine(op: engine.ast.BinaryOp, a: engine.value.Value, b: engine.value.Value) -> engine.value.Value fails { engine.exec.ExecError } {
-    let order = engine.value.compare(a, b)
     truth_value(.Some(match op {
         .And | .Or => return connect(truth(a)?, truth(b)?, op == .Or)
         _ if a is .Null || b is .Null => return .Null
         .Add | .Sub | .Mul | .Div => return arithmetic(op, a, b)?
-        .Eq => order == .Equal
-        .Ne => order != .Equal
-        .Lt => order == .Less
-        .Le => order != .Greater
-        .Gt => order == .Greater
-        .Ge => order != .Less
+        .Eq => order(a, b)? == .Equal
+        .Ne => order(a, b)? != .Equal
+        .Lt => order(a, b)? == .Less
+        .Le => order(a, b)? != .Greater
+        .Gt => order(a, b)? == .Greater
+        .Ge => order(a, b)? != .Less
         .Like => {
             if a is .Text(text) && b is .Text(pattern) { like(text, pattern) } else { fail .Misuse("LIKE needs text on both sides") }
         }
     }))
+}
+
+/// How two values compare for `=`, `<` and the like, where neither is `Null`. Text and numbers do not
+/// compare, and the query fails. SQLite would convert one of them to the type of a column, or put all
+/// numbers first, depending on how the query is written.
+///
+/// Sorting, `MIN` and `MAX` use [[engine.value.compare]] alone. It orders all values, and a column
+/// never mixes the two.
+priv fn order(a: engine.value.Value, b: engine.value.Value) -> Ordering fails { engine.exec.ExecError } {
+    if (a is .Text(_)) != (b is .Text(_)) { fail .Misuse("cannot compare TEXT with a number") }
+    engine.value.compare(a, b)
 }
 
 /// `AND` and `OR`. A side equal to `settles` decides the result alone, even next to a `Null`.

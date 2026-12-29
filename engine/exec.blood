@@ -152,8 +152,8 @@ priv fn read_indexed(t: engine.catalog.Table, index: engine.btree.Tree, mut p: e
 /// Starts on the rows of a table that may go with `row`. `.None` means that there are none.
 ///
 /// A search only leaves out rows that `ON` or `WHERE` would refuse, so it may always be replaced by a scan.
-/// That is done if its key cannot be computed: another term may refuse every row before this matters, and
-/// if none does, the same error comes from there.
+/// That is done if its key cannot be computed or has a type that the column does not compare with. Another
+/// term may refuse every row before this matters, and if none does, the same error comes from there.
 priv fn open(step: engine.plan.Step, row: [engine.value.Value], mut p: engine.pager.Pager) -> Option<Reader> needs { engine.disk.Disk } fails { ExecError } {
     let .Some(search) = step.search else { return .Some(scan(step.table, mut p)?) }
     let key = search.key.eval(row) catch {
@@ -162,6 +162,7 @@ priv fn open(step: engine.plan.Step, row: [engine.value.Value], mut p: engine.pa
     }
     // No comparison with `Null` is true.
     if key is .Null { return .None }
+    if (key is .Text(_)) != (step.table.columns[search.column].kind == .Text) { return .Some(scan(step.table, mut p)?) }
     let index: Option<engine.btree.Tree> = if search.index is .Some(found) { .Some(found.tree) } else { .None }
     let tree = index ?? step.table.tree
     let lo = match search.op {

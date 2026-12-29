@@ -74,6 +74,11 @@ priv fn rows(c: engine.catalog.Catalog, mut p: engine.pager.Pager, sql: str) -> 
     std.text.join(lines, " / ")
 }
 
+/// The rows of `SELECT sql`, or how it fails.
+priv fn outcome(c: engine.catalog.Catalog, mut p: engine.pager.Pager, sql: str) -> str needs { engine.disk.Disk } {
+    rows(c, mut p, sql) catch { e => "$e" }
+}
+
 priv fn assert_rows(c: engine.catalog.Catalog, mut p: engine.pager.Pager, cases: [(str, str)]) needs { engine.disk.Disk, std.test.Asserts } fails { ExecError } {
     for (sql, want) in cases { std.test.assert_eq(sql, rows(c, mut p, sql)?, want) }
 }
@@ -309,7 +314,7 @@ test "every search finds what a scan does" {
                     for term in ["$column $op $constant", "$constant $op $column"] {
                         let sql = "id FROM t WHERE $term ORDER BY id"
                         assert first_step(c, sql)?.starts_with("SEARCH t USING ")
-                        std.test.assert_eq(term, rows(c, mut p, sql)?, rows(c, mut p, "id FROM t WHERE NOT NOT ($term) ORDER BY id")?)
+                        std.test.assert_eq(term, outcome(c, mut p, sql), outcome(c, mut p, "id FROM t WHERE NOT NOT ($term) ORDER BY id"))
                     }
                 }
             }
@@ -320,8 +325,6 @@ test "every search finds what a scan does" {
             ("id FROM t WHERE id > 2.5 AND id < 100", "3 / 4 / 5 / 8")
             ("id FROM t WHERE s > 'a' AND s < 'b'", "2")
             ("id FROM t WHERE r < 0", "-3 / -1")
-            // Every number is less than any text.
-            ("COUNT(*) FROM t WHERE i < ''", "9")
         ])?
     }
 }
@@ -356,6 +359,30 @@ test "primary key lookup" {
             ("name FROM customers WHERE id = 99", "")
             ("name FROM customers WHERE id > 3", "Dee / Éa")
         ])?
+    }
+}
+
+test "comparing text with a number fails with or without an index" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = open_shop()?
+        let mixed = [("orders", "id", "'3'"), ("orders", "customer", "'3'"), ("orders", "price", "''"), ("orders", "item", "5"), ("orders", "item", "2.5")]
+        for with_index in [false, true] {
+            if with_index {
+                for column in ["customer", "price", "item"] { c.create_index(mut p, "orders_$column", "orders", column)? }
+            }
+            for (table, column, constant) in mixed {
+                for op in ["=", "<>", "<", "<=", ">", ">="] {
+                    for term in ["$column $op $constant", "$constant $op $column"] {
+                        assert (try run(c, mut p, "id FROM $table WHERE $term")) is .Err(ExecError.Misuse(_))
+                    }
+                }
+            }
+            assert (try run(c, mut p, "o.id FROM customers c JOIN orders o ON o.customer = c.name")) is .Err(ExecError.Misuse(_))
+            assert (try run(c, mut p, "o.id FROM customers c JOIN orders o ON c.id = o.item")) is .Err(ExecError.Misuse(_))
+            // Terms before it may still refuse every row, and `NULL` compares with anything.
+            assert rows(c, mut p, "id FROM orders WHERE id > 99 AND customer = 'a'")? == ""
+            assert rows(c, mut p, "id FROM orders WHERE customer IS NULL AND customer = 'a'")? == ""
+        }
     }
 }
 
