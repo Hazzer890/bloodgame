@@ -402,6 +402,18 @@ test "run stops at the first failure and keeps what came before" {
     }
 }
 
+test "tables follow the schema through a rollback" {
+    provide { engine.disk.Disk.Memory } {
+        let db = open_books()?
+        assert [t.name.clone() for t in db.tables()?] == ["books", "notes", "pairs"]
+        assert [index.name.clone() for index in db.tables()?[0].indexes] == ["books_year", "books_title"]
+        let _ = db.run("BEGIN; DROP TABLE books; CREATE TABLE extra (a TEXT)")?
+        assert db.tables()?.any { t => t.name == "extra" }
+        let _ = db.run("ROLLBACK")?
+        assert [t.name.clone() for t in db.tables()?] == ["books", "notes", "pairs"]
+    }
+}
+
 test "BEGIN twice fails Transaction" {
     provide { engine.disk.Disk.Memory } {
         let db = open_books()?

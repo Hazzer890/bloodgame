@@ -86,6 +86,13 @@ pub fn Database.close(move db: Database) needs { engine.disk.Disk } fails { Erro
 /// Whether a transaction that `BEGIN` started is open.
 pub fn Database.in_transaction(db: Database) -> bool { db.in_transaction }
 
+/// The tables with their indexes, as the statements so far have left them. This reads the schema again if a
+/// failure or a `ROLLBACK` made that necessary, and fails with `NotRun` if it cannot.
+pub fn Database.tables(mut db: Database) -> [engine.catalog.Table] needs { engine.disk.Disk } fails { Error } {
+    db.refresh()?
+    db.catalog.tables
+}
+
 /// Runs every statement in `sql` and returns one [[Outcome]] for each. If any of it does not parse, none
 /// of it runs.
 ///
@@ -114,13 +121,7 @@ pub fn Database.run(mut db: Database, sql: str) -> Vec<Outcome> needs { engine.d
 /// Should the program stop after a commit has failed and before it is undone or retried, the next
 /// [[Database.open]] may find it applied.
 pub fn Database.run_statement(mut db: Database, s: engine.ast.Statement) -> Outcome needs { engine.disk.Disk } fails { Error } {
-    if db.is_stale {
-        db.restore() catch {
-            Error.Storage(cause) => fail .NotRun(cause)
-            e => fail e
-        }
-        db.is_stale = false
-    }
+    db.refresh()?
     if db.in_transaction { db.pager.mark() }
     try {
         if is_write(s) && !db.in_transaction { db.commit_alone(s)? } else { db.execute(s)? }
@@ -128,6 +129,16 @@ pub fn Database.run_statement(mut db: Database, s: engine.ast.Statement) -> Outc
         db.is_stale = (try db.restore()) is .Err(_)
         fail e
     } }
+}
+
+/// Finishes a [[Database.restore]] that is still due.
+priv fn Database.refresh(mut db: Database) needs { engine.disk.Disk } fails { Error } {
+    if !db.is_stale { return }
+    db.restore() catch {
+        Error.Storage(cause) => fail .NotRun(cause)
+        e => fail e
+    }
+    db.is_stale = false
 }
 
 /// Undoes what a failed statement did, and reads the schema again.
