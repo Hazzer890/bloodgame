@@ -359,6 +359,49 @@ test "primary key lookup" {
     }
 }
 
+test "a search key that cannot be computed is left to the filter" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = open_shop()?
+        c.create_table(mut p, "a", [
+            engine.catalog.Column { name: "id", kind: .Integer, primary_key: true }
+            engine.catalog.Column { name: "v", kind: .Integer }
+        ])?
+        c.create_table(mut p, "b", [
+            engine.catalog.Column { name: "id", kind: .Integer, primary_key: true }
+            engine.catalog.Column { name: "i", kind: .Integer }
+        ])?
+        insert(c, mut p, "a", "(1, 1), (2, 9223372036854775807), (3, NULL), (4, 5)")?
+        insert(c, mut p, "b", "(1, 2), (2, 2), (3, NULL), (4, 6)")?
+        let cases = [
+            ("a.id, b.id FROM a JOIN b ON a.v < 100 AND b.i = a.v + 1", "1|1 / 1|2 / 4|4")
+            ("a.id, b.id FROM a JOIN b ON a.v < 100 AND b.id = a.v + 1", "1|2")
+            ("id FROM b WHERE 0 AND i = 9223372036854775807 + 1", "")
+            ("id FROM b WHERE 0 AND id = 9223372036854775807 + 1", "")
+            ("id FROM b WHERE 0 AND i > -('a')", "")
+        ]
+        assert_rows(c, mut p, cases)?
+        c.create_index(mut p, "b_i", "b", "i")?
+        assert engine.plan.explain(c, parsed(cases[0].0))? == ["SCAN a", "  SEARCH b USING INDEX b_i (i = ?)"]
+        assert_rows(c, mut p, cases)?
+        // Nothing guards the key here.
+        assert (try run(c, mut p, "a.id FROM a JOIN b ON b.i = a.v + 1")) is .Err(ExecError.Overflow)
+    }
+}
+
+test "a row that disagrees with its index entry is left out" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = open_shop()?
+        c.create_index(mut p, "orders_customer", "orders", "customer")?
+        let .Some(orders) = c.table("orders") else { fail std.NotFound {} }
+        let key = engine.btree.encode_row_id(3)
+        let row = std.bytes.Bytes.new()
+        engine.record.encode([.Int(3), .Int(9), .Text("tea"), .Int(5), .Real(3.5)], mut row)
+        let _ = orders.tree.remove(mut p, key)?
+        orders.tree.insert(mut p, key, row)?
+        assert rows(c, mut p, "id FROM orders WHERE customer = 3")? == "6 / 10 / 13"
+    }
+}
+
 test "a limit without a sort reads only the rows it needs" {
     provide { engine.disk.Disk.Memory } {
         let (p, c) = open_shop()?

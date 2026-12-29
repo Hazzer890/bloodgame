@@ -10,7 +10,7 @@ namespace engine.plan
 pub struct Plan {
     /// The tables, outermost first. Each is read once for every row of those before it.
     pub steps: Vec<Step>
-    /// What is left of `WHERE` once a search has taken its term. All must hold.
+    /// The terms of `WHERE`, the one that the first step searches by included. All must hold.
     pub filter: Vec<engine.eval.Expr>
     pub grouping: Option<Grouping>
     pub outputs: Vec<Output>
@@ -75,14 +75,11 @@ pub fn build(c: engine.catalog.Catalog, s: engine.ast.Select) -> Plan fails { en
     for join in s.joins {
         let step = add_table(mut scope, c, join.table)?
         step.on = split_terms(scope.bind(join.on)?)
-        if step.find_search(step.on, [.Eq]) is .Some((search, _)) { step.search = .Some(search) }
+        step.search = step.find_search(step.on, [.Eq])
         steps.push(move step)
     }
     let filter = if s.filter is .Some(e) { split_terms(scope.bind(e)?) } else { [] }
-    if !steps.is_empty() && steps[0].find_search(filter, [.Eq, .Lt, .Le, .Gt, .Ge]) is .Some((search, term)) {
-        steps[0].search = .Some(search)
-        let _ = filter.try_remove(term)
-    }
+    if !steps.is_empty() { steps[0].search = steps[0].find_search(filter, [.Eq, .Lt, .Le, .Gt, .Ge]) }
 
     let keys: Vec<engine.eval.Expr> = []
     for e in s.group_by {
@@ -126,7 +123,8 @@ pub fn build(c: engine.catalog.Catalog, s: engine.ast.Select) -> Plan fails { en
 ///
 /// Tables are in the order the query names them, and each is read once for every row of those above
 /// it. Names are written as in the schema, never as aliases, and `?` stands for the value searched for.
-/// If the constant is on the left, the comparison is turned around: `3 < a` gives `a > ?`.
+/// If the constant is on the left, the comparison is turned around: `3 < a` gives `a > ?`. A search whose
+/// value cannot be computed for some row falls back to a scan while the query runs.
 ///
 /// `FILTER` is there if `WHERE` has a term that the search of the first table does not cover, `GROUP`
 /// if there is a `GROUP BY` or an aggregate, `SORT` if there is an `ORDER BY`, and `LIMIT` if a limit or
@@ -136,7 +134,9 @@ pub fn explain(c: engine.catalog.Catalog, s: engine.ast.Select) -> Vec<str> fail
     let plan = build(c, s)?
     let lines = []
     for i in 0..plan.steps.len() { lines.push("${std.text.repeat("  ", i)}${plan.steps[i].describe()}") }
-    if !plan.filter.is_empty() { lines.push("FILTER") }
+    // The first search answers one term of the filter.
+    let covered: u64 = if !plan.steps.is_empty() && plan.steps[0].search is .Some(_) { 1 } else { 0 }
+    if plan.filter.len() > covered { lines.push("FILTER") }
     if plan.grouping is .Some(_) { lines.push("GROUP") }
     if !plan.order.is_empty() { lines.push("SORT") }
     if plan.limit is .Some(_) || plan.offset > 0 { lines.push("LIMIT") }
@@ -179,14 +179,14 @@ priv fn split_terms(move e: engine.eval.Expr) -> Vec<engine.eval.Expr> {
     terms
 }
 
-/// The best search that one of `terms` allows with an operator from `ops`, and which term that is.
-priv fn Step.find_search(s: Step, terms: [engine.eval.Expr], ops: [engine.ast.BinaryOp]) -> Option<(Search, u64)> {
-    let best: Option<(Search, u64)> = .None
-    for i in 0..terms.len() {
-        let .Binary { op, l, r } = terms[i] else { continue }
+/// The best search that one of `terms` allows with an operator from `ops`.
+priv fn Step.find_search(s: Step, terms: [engine.eval.Expr], ops: [engine.ast.BinaryOp]) -> Option<Search> {
+    let best: Option<Search> = .None
+    for term in terms {
+        let .Binary { op, l, r } = term else { continue }
         for found in [s.search_on(l.view(), op, r.view()), s.search_on(r.view(), turned_around(op), l.view())] {
-            if found is .Some(search) && ops.any({ allowed => allowed == search.op }) && (best is .None || best is .Some((other, _)) && search.rank() < other.rank()) {
-                best = .Some((search.clone(), i))
+            if found is .Some(search) && ops.any({ allowed => allowed == search.op }) && (best is .None || best is .Some(other) && search.rank() < other.rank()) {
+                best = .Some(search.clone())
             }
         }
     }

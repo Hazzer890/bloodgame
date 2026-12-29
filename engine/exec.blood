@@ -29,13 +29,20 @@ pub struct Rows {
 
 /// Walks the tables of a plan as nested loops, the last table innermost.
 priv struct Source {
-    /// The values of the tables that have a cursor. The rest of the row is not read yet.
+    /// The values of the tables that have a reader. The rest of the row is not read yet.
     row: Vec<engine.value.Value> = []
     /// One per table, down to the innermost that has been reached.
-    cursors: Vec<engine.btree.Cursor> = []
+    readers: Vec<Reader> = []
     is_started: bool = false
     key: std.bytes.Bytes = std.bytes.Bytes.new()
     data: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// A place in one table.
+priv struct Reader {
+    cursor: engine.btree.Cursor
+    /// The index that `cursor` walks, or `.None` if it walks the table itself.
+    index: Option<engine.btree.Tree>
 }
 
 /// The rows seen so far that belong together.
@@ -108,14 +115,14 @@ priv fn Source.next(mut s: Source, plan: engine.plan.Plan, mut p: engine.pager.P
     s.is_started = true
     loop {
         if is_ready {
-            if s.cursors.len() < plan.steps.len() {
-                if open(plan.steps[s.cursors.len()], s.row, mut p)? is .Some(cursor) { s.cursors.push(cursor) }
+            if s.readers.len() < plan.steps.len() {
+                if open(plan.steps[s.readers.len()], s.row, mut p)? is .Some(reader) { s.readers.push(reader) }
             } else if all_hold(plan.filter, s.row)? {
                 return true
             }
         }
-        if s.cursors.is_empty() { return false }
-        is_ready = s.advance(plan.steps[s.cursors.len() - 1], mut p)?
+        if s.readers.is_empty() { return false }
+        is_ready = s.advance(plan.steps[s.readers.len() - 1], mut p)?
     }
 }
 
@@ -123,34 +130,40 @@ priv fn Source.next(mut s: Source, plan: engine.plan.Plan, mut p: engine.pager.P
 /// end of the table this closes it instead.
 priv fn Source.advance(mut s: Source, step: engine.plan.Step, mut p: engine.pager.Pager) -> bool needs { engine.disk.Disk } fails { ExecError } {
     s.row.truncate(step.start)
-    let last = s.cursors.len() - 1
+    let last = s.readers.len() - 1
     try {
-        if !s.cursors[last].next(mut p, mut s.key, mut s.data)? {
-            s.cursors.truncate(last)
+        if !s.readers[last].cursor.next(mut p, mut s.key, mut s.data)? {
+            s.readers.truncate(last)
             return false
         }
-        if step.search is .Some(search) && search.index is .Some(index) { read_indexed(step.table, index, mut p, s.key, mut s.data)? }
+        if s.readers[last].index is .Some(index) { read_indexed(step.table, index, mut p, s.key, mut s.data)? }
         s.row.append_move(step.table.decode_row(s.data)?)
     } catch { e => fail .Schema(.Tree(e)) }
     all_hold(step.on, s.row)?
 }
 
 /// Reads the row that an index entry points to.
-priv fn read_indexed(t: engine.catalog.Table, index: engine.catalog.Index, mut p: engine.pager.Pager, entry: [u8], mut out: std.bytes.Bytes) needs { engine.disk.Disk } fails { engine.btree.TreeError } {
+priv fn read_indexed(t: engine.catalog.Table, index: engine.btree.Tree, mut p: engine.pager.Pager, entry: [u8], mut out: std.bytes.Bytes) needs { engine.disk.Disk } fails { engine.btree.TreeError } {
     let fields = engine.record.decode(entry) ?? []
     if fields.len() == 2 && fields[1] is .Int(id) && t.tree.get(mut p, engine.btree.encode_row_id(id), mut out)? { return }
-    fail .Pager(.Corrupt { page: index.tree.root.n, what: "index entry has no row" })
+    fail .Pager(.Corrupt { page: index.root.n, what: "index entry has no row" })
 }
 
 /// Starts on the rows of a table that may go with `row`. `.None` means that there are none.
-priv fn open(step: engine.plan.Step, row: [engine.value.Value], mut p: engine.pager.Pager) -> Option<engine.btree.Cursor> needs { engine.disk.Disk } fails { ExecError } {
-    let .Some(search) = step.search else {
-        return .Some(step.table.tree.scan(mut p, .None, .None) catch { e => fail .Schema(.Tree(e)) })
+///
+/// A search only leaves out rows that `ON` or `WHERE` would refuse, so it may always be replaced by a scan.
+/// That is done if its key cannot be computed: another term may refuse every row before this matters, and
+/// if none does, the same error comes from there.
+priv fn open(step: engine.plan.Step, row: [engine.value.Value], mut p: engine.pager.Pager) -> Option<Reader> needs { engine.disk.Disk } fails { ExecError } {
+    let .Some(search) = step.search else { return .Some(scan(step.table, mut p)?) }
+    let key = search.key.eval(row) catch {
+        ExecError.Overflow | ExecError.Misuse { .. } => return .Some(scan(step.table, mut p)?)
+        e => fail e
     }
-    let key = search.key.eval(row)?
     // No comparison with `Null` is true.
     if key is .Null { return .None }
-    let tree = if search.index is .Some(index) { index.tree } else { step.table.tree }
+    let index: Option<engine.btree.Tree> = if search.index is .Some(found) { .Some(found.tree) } else { .None }
+    let tree = index ?? step.table.tree
     let lo = match search.op {
         .Eq | .Ge => bound(tree.kind, key, false)
         .Gt => bound(tree.kind, key, true)
@@ -163,8 +176,14 @@ priv fn open(step: engine.plan.Step, row: [engine.value.Value], mut p: engine.pa
         _ => .None
     }
     try {
-        .Some(if hi is .Some(hi) { tree.scan(mut p, .Some(lo), .Some(hi))? } else { tree.scan(mut p, .Some(lo), .None)? })
+        let cursor = if hi is .Some(end) { tree.scan(mut p, .Some(lo), .Some(end))? } else { tree.scan(mut p, .Some(lo), .None)? }
+        .Some(Reader { cursor, index })
     } catch { e => fail .Schema(.Tree(e)) }
+}
+
+/// Starts on all rows of a table.
+priv fn scan(t: engine.catalog.Table, mut p: engine.pager.Pager) -> Reader needs { engine.disk.Disk } fails { ExecError } {
+    Reader { cursor: t.tree.scan(mut p, .None, .None) catch { e => fail .Schema(.Tree(e)) }, index: .None }
 }
 
 /// The place in a tree just before every entry for the value `v`, or just after them if `is_after`.
