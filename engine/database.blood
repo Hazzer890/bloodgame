@@ -27,7 +27,7 @@ namespace engine.database
 @derive(Show)
 pub enum Error {
     Parse(engine.parser.Error)
-    Exec(engine.exec.Error)
+    Exec(engine.eval.Error)
     /// The disk refused, or the file is damaged or no database. This is never inside `Exec`.
     Storage(engine.pager.Error)
     /// The statement was not tried, since the disk still refuses to undo an earlier one (see
@@ -222,7 +222,7 @@ priv fn Database.execute(mut db: Database, s: engine.ast.Statement) -> Outcome n
 }
 
 /// Gives trouble with the disk or the file one place in [[Error]], however deep it came up.
-priv fn exec_error(move e: engine.exec.Error) -> Error {
+priv fn exec_error(move e: engine.eval.Error) -> Error {
     if e is .Schema(.Tree(.Pager(cause))) { .Storage(cause.clone()) } else { .Exec(e) }
 }
 

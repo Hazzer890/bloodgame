@@ -10,12 +10,12 @@ priv const ORDERS: str = """
     """
 
 /// Adds the rows in `values`, written as SQL, to a table.
-priv fn insert_values(c: engine.catalog.Catalog, mut p: engine.pager.Pager, table: str, values: str) needs { engine.disk.Disk } fails { Error } {
+priv fn insert_values(c: engine.catalog.Catalog, mut p: engine.pager.Pager, table: str, values: str) needs { engine.disk.Disk } fails { engine.eval.Error } {
     if statement("INSERT INTO $table VALUES $values") is .Insert { rows, .. } { let _ = insert(c, mut p, table, [], rows)? }
 }
 
 /// A new database holding `customers` and `orders`, with no indexes, in an open transaction.
-priv fn open_shop() -> (engine.pager.Pager, engine.catalog.Catalog) needs { engine.disk.Disk } fails { engine.pager.Error, engine.catalog.Error, Error } {
+priv fn open_shop() -> (engine.pager.Pager, engine.catalog.Catalog) needs { engine.disk.Disk } fails { engine.pager.Error, engine.catalog.Error, engine.eval.Error } {
     let p = engine.pager.Pager.open("a.db", engine.pager.Options {})?
     let c = engine.catalog.Catalog.load(mut p)?
     p.begin()?
@@ -49,7 +49,7 @@ priv fn parsed(sql: str) -> engine.ast.Select {
     if statement("SELECT $sql") is .Select(s) { s.clone() } else { engine.ast.Select { items: [] } }
 }
 
-priv fn run(c: engine.catalog.Catalog, mut p: engine.pager.Pager, sql: str) -> Rows needs { engine.disk.Disk } fails { Error } {
+priv fn run(c: engine.catalog.Catalog, mut p: engine.pager.Pager, sql: str) -> Rows needs { engine.disk.Disk } fails { engine.eval.Error } {
     select(c, mut p, parsed(sql))?
 }
 
@@ -63,22 +63,22 @@ priv fn show(v: engine.value.Value) -> str {
 }
 
 /// The rows of `SELECT sql`, as `1|a / 2|b`.
-priv fn rows(c: engine.catalog.Catalog, mut p: engine.pager.Pager, sql: str) -> str needs { engine.disk.Disk } fails { Error } {
+priv fn rows(c: engine.catalog.Catalog, mut p: engine.pager.Pager, sql: str) -> str needs { engine.disk.Disk } fails { engine.eval.Error } {
     let lines = [std.text.join([show(v) for v in row], "|") for row in run(c, mut p, sql)?.rows]
     std.text.join(lines, " / ")
 }
 
-priv fn assert_rows(c: engine.catalog.Catalog, mut p: engine.pager.Pager, cases: [(str, str)]) needs { engine.disk.Disk, std.test.Asserts } fails { Error } {
+priv fn assert_rows(c: engine.catalog.Catalog, mut p: engine.pager.Pager, cases: [(str, str)]) needs { engine.disk.Disk, std.test.Asserts } fails { engine.eval.Error } {
     for (sql, want) in cases { std.test.assert_eq(sql, rows(c, mut p, sql)?, want) }
 }
 
 /// The plan of `SELECT sql`.
-priv fn explained(c: engine.catalog.Catalog, sql: str) -> Vec<str> fails { Error } {
+priv fn explained(c: engine.catalog.Catalog, sql: str) -> Vec<str> fails { engine.eval.Error } {
     engine.plan.explain(c, statement("SELECT $sql"))?
 }
 
 /// The first line of the plan of `SELECT sql`.
-priv fn first_step(c: engine.catalog.Catalog, sql: str) -> str fails { Error } {
+priv fn first_step(c: engine.catalog.Catalog, sql: str) -> str fails { engine.eval.Error } {
     explained(c, sql)?[0].clone()
 }
 
@@ -115,8 +115,8 @@ test "a select without a table has one row" {
             ("COUNT(*) WHERE 0", "0")
             ("1 LIMIT 0", "")
         ])?
-        assert (try run(c, mut p, "id")) is .Err(Error.NoSuchColumn("id"))
-        assert (try run(c, mut p, "*")) is .Err(Error.Misuse(_))
+        assert (try run(c, mut p, "id")) is .Err(engine.eval.Error.NoSuchColumn("id"))
+        assert (try run(c, mut p, "*")) is .Err(engine.eval.Error.Misuse(_))
     }
 }
 
@@ -253,9 +253,9 @@ test "order by, limit and offset" {
             ("id FROM customers LIMIT 9223372036854775807 OFFSET 9223372036854775807", "")
         ])?
         for clause in ["LIMIT 'a'", "LIMIT 1.0", "LIMIT NULL", "LIMIT 1 OFFSET -1", "LIMIT 1 OFFSET 0.5", "LIMIT COUNT(*)"] {
-            assert (try run(c, mut p, "id FROM customers $clause")) is .Err(Error.Misuse(_))
+            assert (try run(c, mut p, "id FROM customers $clause")) is .Err(engine.eval.Error.Misuse(_))
         }
-        assert (try run(c, mut p, "id FROM customers LIMIT id")) is .Err(Error.NoSuchColumn("id"))
+        assert (try run(c, mut p, "id FROM customers LIMIT id")) is .Err(engine.eval.Error.NoSuchColumn("id"))
     }
 }
 
@@ -368,12 +368,12 @@ test "comparing text with a number fails with or without an index" {
             for (table, column, constant) in mixed {
                 for op in ["=", "<>", "<", "<=", ">", ">="] {
                     for term in ["$column $op $constant", "$constant $op $column"] {
-                        assert (try run(c, mut p, "id FROM $table WHERE $term")) is .Err(Error.Misuse(_))
+                        assert (try run(c, mut p, "id FROM $table WHERE $term")) is .Err(engine.eval.Error.Misuse(_))
                     }
                 }
             }
-            assert (try run(c, mut p, "o.id FROM customers c JOIN orders o ON o.customer = c.name")) is .Err(Error.Misuse(_))
-            assert (try run(c, mut p, "o.id FROM customers c JOIN orders o ON c.id = o.item")) is .Err(Error.Misuse(_))
+            assert (try run(c, mut p, "o.id FROM customers c JOIN orders o ON o.customer = c.name")) is .Err(engine.eval.Error.Misuse(_))
+            assert (try run(c, mut p, "o.id FROM customers c JOIN orders o ON c.id = o.item")) is .Err(engine.eval.Error.Misuse(_))
             // `NULL` compares with anything.
             assert rows(c, mut p, "id FROM orders WHERE customer = NULL OR item < NULL OR id = 1")? == "1"
         }
@@ -404,8 +404,8 @@ test "wrong types fail before any row is read" {
         for with_index in [false, true] {
             if with_index { c.create_index(mut p, "orders_customer", "orders", "customer")? }
             for sql in queries {
-                assert (try run(c, mut p, sql)) is .Err(Error.Misuse(_))
-                assert (try explained(c, sql)) is .Err(Error.Misuse(_))
+                assert (try run(c, mut p, sql)) is .Err(engine.eval.Error.Misuse(_))
+                assert (try explained(c, sql)) is .Err(engine.eval.Error.Misuse(_))
             }
         }
     }
@@ -423,7 +423,7 @@ test "an index may skip a row that would overflow" {
         // Overflow depends on the values, so it takes reading row 1 to notice. A scan does, and a search
         // for another row does not.
         let sql = "id FROM b WHERE v + 1 > 0 AND i = 6"
-        assert (try run(c, mut p, sql)) is .Err(Error.Overflow)
+        assert (try run(c, mut p, sql)) is .Err(engine.eval.Error.Overflow)
         c.create_index(mut p, "b_i", "b", "i")?
         assert rows(c, mut p, sql)? == ""
     }
@@ -453,7 +453,7 @@ test "a search key that cannot be computed is left to the filter" {
         assert explained(c, cases[0].0)? == ["SCAN a", "  SEARCH b USING INDEX b_i (i = ?)"]
         assert_rows(c, mut p, cases)?
         // Nothing guards the key here.
-        assert (try run(c, mut p, "a.id FROM a JOIN b ON b.i = a.v + 1")) is .Err(Error.Overflow)
+        assert (try run(c, mut p, "a.id FROM a JOIN b ON b.i = a.v + 1")) is .Err(engine.eval.Error.Overflow)
     }
 }
 
@@ -477,7 +477,7 @@ test "a limit without a sort reads only the rows it needs" {
         // Row 3 would overflow.
         let big = "9223372036854775805 + id FROM customers"
         assert rows(c, mut p, "$big LIMIT 2")? == "9223372036854775806 / 9223372036854775807"
-        assert (try run(c, mut p, "$big LIMIT 3")) is .Err(Error.Overflow)
+        assert (try run(c, mut p, "$big LIMIT 3")) is .Err(engine.eval.Error.Overflow)
     }
 }
 
@@ -492,21 +492,21 @@ test "rows skipped by an offset are not evaluated" {
             ("v + 1 FROM a GROUP BY v LIMIT 2 OFFSET 2", "NULL / 6")
             ("v + 1 FROM a LIMIT 0 OFFSET 1", "")
         ])?
-        assert (try run(c, mut p, "v + 1 FROM a LIMIT 1 OFFSET 1")) is .Err(Error.Overflow)
+        assert (try run(c, mut p, "v + 1 FROM a LIMIT 1 OFFSET 1")) is .Err(engine.eval.Error.Overflow)
     }
 }
 
 test "arithmetic edges" {
     provide { engine.disk.Disk.Memory } {
         let (p, c) = open_shop()?
-        assert (try run(c, mut p, "9223372036854775807 + 1")) is .Err(Error.Overflow)
+        assert (try run(c, mut p, "9223372036854775807 + 1")) is .Err(engine.eval.Error.Overflow)
         assert_rows(c, mut p, [("1 / 0, 7 / 2, -7 / 2, 7 / 2.0", "NULL|3|-3|3.5")])?
 
         c.create_table(mut p, "big", [engine.catalog.Column { name: "a", kind: .Integer }])?
         insert_values(c, mut p, "big", "(9223372036854775807)")?
         assert rows(c, mut p, "SUM(a) FROM big")? == "9223372036854775807"
         insert_values(c, mut p, "big", "(9223372036854775807)")?
-        assert (try run(c, mut p, "SUM(a) FROM big")) is .Err(Error.Overflow)
+        assert (try run(c, mut p, "SUM(a) FROM big")) is .Err(engine.eval.Error.Overflow)
         // An average is a `REAL` from the start.
         assert rows(c, mut p, "AVG(a), SUM(a + 0.0) FROM big")? == "9.223372036854776e18|1.8446744073709552e19"
 
@@ -521,19 +521,19 @@ test "errors" {
     provide { engine.disk.Disk.Memory } {
         let (p, c) = open_shop()?
         let join = "FROM customers c JOIN orders o ON o.customer = c.id"
-        assert (try run(c, mut p, "nope FROM customers")) is .Err(Error.NoSuchColumn("nope"))
-        assert (try run(c, mut p, "x.id FROM customers")) is .Err(Error.NoSuchColumn("x.id"))
+        assert (try run(c, mut p, "nope FROM customers")) is .Err(engine.eval.Error.NoSuchColumn("nope"))
+        assert (try run(c, mut p, "x.id FROM customers")) is .Err(engine.eval.Error.NoSuchColumn("x.id"))
         // An alias replaces the name of its table.
-        assert (try run(c, mut p, "customers.id FROM customers c")) is .Err(Error.NoSuchColumn("customers.id"))
-        assert (try run(c, mut p, "id $join")) is .Err(Error.AmbiguousColumn("id"))
-        assert (try run(c, mut p, "1 FROM customers c JOIN orders o ON customer = id")) is .Err(Error.AmbiguousColumn("id"))
-        assert (try run(c, mut p, "orders.id FROM orders JOIN orders ON 1")) is .Err(Error.AmbiguousColumn("orders.id"))
+        assert (try run(c, mut p, "customers.id FROM customers c")) is .Err(engine.eval.Error.NoSuchColumn("customers.id"))
+        assert (try run(c, mut p, "id $join")) is .Err(engine.eval.Error.AmbiguousColumn("id"))
+        assert (try run(c, mut p, "1 FROM customers c JOIN orders o ON customer = id")) is .Err(engine.eval.Error.AmbiguousColumn("id"))
+        assert (try run(c, mut p, "orders.id FROM orders JOIN orders ON 1")) is .Err(engine.eval.Error.AmbiguousColumn("orders.id"))
         assert rows(c, mut p, "item $join WHERE city = 'London' LIMIT 1")? == "tea"
         // A condition sees only the tables up to its own.
-        assert (try run(c, mut p, "1 FROM customers a JOIN orders o ON b.id = 1 JOIN customers b ON 1")) is .Err(Error.NoSuchColumn("b.id"))
-        assert (try run(c, mut p, "* FROM nope")) is .Err(Error.Schema(.NoSuchTable("nope")))
+        assert (try run(c, mut p, "1 FROM customers a JOIN orders o ON b.id = 1 JOIN customers b ON 1")) is .Err(engine.eval.Error.NoSuchColumn("b.id"))
+        assert (try run(c, mut p, "* FROM nope")) is .Err(engine.eval.Error.Schema(.NoSuchTable("nope")))
         // Names are checked even if there is no row to use them on.
-        assert (try run(c, mut p, "nope FROM customers WHERE 0")) is .Err(Error.NoSuchColumn("nope"))
+        assert (try run(c, mut p, "nope FROM customers WHERE 0")) is .Err(engine.eval.Error.NoSuchColumn("nope"))
         for sql in [
             "id FROM orders WHERE COUNT(*) > 1"
             "1 FROM customers c JOIN orders o ON SUM(o.id) = 1"
@@ -551,7 +551,7 @@ test "errors" {
             "SUM(item) FROM orders"
             "AVG(item) FROM orders WHERE id = 1"
             "id FROM orders WHERE item"
-        ] { assert (try run(c, mut p, sql)) is .Err(Error.Misuse(_)) }
+        ] { assert (try run(c, mut p, sql)) is .Err(engine.eval.Error.Misuse(_)) }
     }
 }
 
@@ -576,6 +576,6 @@ test "a damaged index is reported" {
         c.create_index(mut p, "orders_customer", "orders", "customer")?
         let .Some(orders) = c.table("orders") else { fail std.NotFound {} }
         let _ = orders.tree.remove(mut p, engine.btree.encode_row_id(3))?
-        assert (try run(c, mut p, "* FROM orders WHERE customer = 3")) is .Err(Error.Schema(.Tree(.Pager(.Corrupt { .. }))))
+        assert (try run(c, mut p, "* FROM orders WHERE customer = 3")) is .Err(engine.eval.Error.Schema(.Tree(.Pager(.Corrupt { .. }))))
     }
 }

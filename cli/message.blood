@@ -14,7 +14,7 @@ pub fn text(e: engine.database.Error) -> str {
     })
 }
 
-priv fn exec_text(e: engine.exec.Error) -> str {
+priv fn exec_text(e: engine.eval.Error) -> str {
     match e {
         .Schema(cause) => schema_text(cause)
         .NoSuchColumn(name) => "no such column: $name"

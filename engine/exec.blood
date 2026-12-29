@@ -8,22 +8,6 @@
 /// transaction, and one that fails may have changed some rows already, so its caller must undo it.
 namespace engine.exec
 
-/// Why a statement could not run.
-@derive(Show)
-pub enum Error {
-    /// The catalog refused: there is no such table, a row breaks a constraint or does not fit its table,
-    /// or the database could not be read. [[engine.database]] reports the last of these as `Storage`.
-    Schema(engine.catalog.Error)
-    /// Written as in the query, so with the table if the query gave one.
-    NoSuchColumn { name: str }
-    /// Several tables have the column.
-    AmbiguousColumn { name: str }
-    /// Integer arithmetic or a `SUM` left the range of an `INTEGER`.
-    Overflow
-    /// The statement makes no sense, for example an aggregate in `WHERE` or text in a sum.
-    Misuse { why: str }
-}
-
 /// The result of a query.
 @derive(Eq, Show)
 pub struct Rows {
@@ -74,7 +58,7 @@ priv struct Found {
 
 /// Runs a `SELECT`. It only reads, in a transaction or outside one. Without `ORDER BY`, rows come in the
 /// order the plan finds them, and groups in the order of their first rows.
-pub fn select(c: engine.catalog.Catalog, mut p: engine.pager.Pager, s: engine.ast.Select) -> Rows needs { engine.disk.Disk } fails { Error } {
+pub fn select(c: engine.catalog.Catalog, mut p: engine.pager.Pager, s: engine.ast.Select) -> Rows needs { engine.disk.Disk } fails { engine.eval.Error } {
     let plan = engine.plan.build(c, s)?
     let sorts = !plan.order.is_empty()
     // Without a sort, a row outside the offset and limit never has to be evaluated. With one, any row may
@@ -107,7 +91,7 @@ pub fn select(c: engine.catalog.Catalog, mut p: engine.pager.Pager, s: engine.as
 
 /// Runs an `INSERT` and returns the number of rows. A column that is not in `columns` gets `Null`. In the
 /// primary key that means the next row id.
-pub fn insert(c: engine.catalog.Catalog, mut p: engine.pager.Pager, table: str, columns: [str], rows: [Vec<engine.ast.Expr>]) -> u64 needs { engine.disk.Disk } fails { Error } {
+pub fn insert(c: engine.catalog.Catalog, mut p: engine.pager.Pager, table: str, columns: [str], rows: [Vec<engine.ast.Expr>]) -> u64 needs { engine.disk.Disk } fails { engine.eval.Error } {
     let t = c.require_table(table) catch { e => fail .Schema(e) }
     let targets = if columns.is_empty() { [i for i in 0..t.columns.len()] } else { engine.plan.find_columns(t, columns)? }
     let scope = engine.eval.Scope {}
@@ -125,7 +109,7 @@ pub fn insert(c: engine.catalog.Catalog, mut p: engine.pager.Pager, table: str, 
 /// Rows with a new primary key are all taken out before any is put back. So `id = id + 1` works on
 /// neighbouring rows, and only a key that is still taken at the end fails `DuplicateKey`. A primary key set
 /// to `NULL` fails `NotNull`, unlike in an `INSERT`, where it asks for the next row id.
-pub fn update(c: engine.catalog.Catalog, mut p: engine.pager.Pager, table: str, sets: [engine.ast.Assignment], filter: Option<engine.ast.Expr>) -> u64 needs { engine.disk.Disk } fails { Error } {
+pub fn update(c: engine.catalog.Catalog, mut p: engine.pager.Pager, table: str, sets: [engine.ast.Assignment], filter: Option<engine.ast.Expr>) -> u64 needs { engine.disk.Disk } fails { engine.eval.Error } {
     let plan = engine.plan.build_update(c, table, sets, filter)?
     let changed: Vec<(i64, Vec<engine.value.Value>)> = []
     let source = Source {}
@@ -155,7 +139,7 @@ pub fn update(c: engine.catalog.Catalog, mut p: engine.pager.Pager, table: str, 
 }
 
 /// Runs a `DELETE` and returns the number of rows.
-pub fn delete(c: engine.catalog.Catalog, mut p: engine.pager.Pager, table: str, filter: Option<engine.ast.Expr>) -> u64 needs { engine.disk.Disk } fails { Error } {
+pub fn delete(c: engine.catalog.Catalog, mut p: engine.pager.Pager, table: str, filter: Option<engine.ast.Expr>) -> u64 needs { engine.disk.Disk } fails { engine.eval.Error } {
     let plan = engine.plan.build_matching(c, table, filter)?
     let ids: Vec<i64> = []
     let source = Source {}
@@ -164,7 +148,7 @@ pub fn delete(c: engine.catalog.Catalog, mut p: engine.pager.Pager, table: str, 
     ids.len()
 }
 
-priv fn evaluate(plan: engine.plan.Plan, row: [engine.value.Value]) -> Found fails { Error } {
+priv fn evaluate(plan: engine.plan.Plan, row: [engine.value.Value]) -> Found fails { engine.eval.Error } {
     Found {
         sort_key: [key.e.eval(row)? for key in plan.order]
         values: [output.e.eval(row)? for output in plan.outputs]
@@ -181,7 +165,7 @@ priv fn compare_keys(order: [engine.plan.SortKey], a: [engine.value.Value], b: [
 
 /// Moves on to the next row that passes every `ON` and the `WHERE`. Returns false once there is none.
 /// A plan without tables has one empty row.
-priv fn Source.next(mut s: Source, plan: engine.plan.Plan, mut p: engine.pager.Pager) -> bool needs { engine.disk.Disk } fails { Error } {
+priv fn Source.next(mut s: Source, plan: engine.plan.Plan, mut p: engine.pager.Pager) -> bool needs { engine.disk.Disk } fails { engine.eval.Error } {
     // Whether `row` has passed so far and is ready for the next table.
     let is_ready = !s.is_started
     s.is_started = true
@@ -200,7 +184,7 @@ priv fn Source.next(mut s: Source, plan: engine.plan.Plan, mut p: engine.pager.P
 
 /// Reads the next row of the innermost open table into `row`, and says whether it passes `ON`. At the
 /// end of the table this closes it instead.
-priv fn Source.advance(mut s: Source, step: engine.plan.Step, mut p: engine.pager.Pager) -> bool needs { engine.disk.Disk } fails { Error } {
+priv fn Source.advance(mut s: Source, step: engine.plan.Step, mut p: engine.pager.Pager) -> bool needs { engine.disk.Disk } fails { engine.eval.Error } {
     s.row.truncate(step.start)
     let last = s.readers.len() - 1
     try {
@@ -232,10 +216,10 @@ priv fn damaged(tree: engine.btree.Tree, what: str) -> engine.btree.Error { .Pag
 /// A search only leaves out rows that `ON` or `WHERE` would refuse, so it may always be replaced by a scan.
 /// That is done if its key cannot be computed or has a type that the column does not compare with. Another
 /// term may refuse every row before this matters, and if none does, the same error comes from there.
-priv fn open(step: engine.plan.Step, row: [engine.value.Value], mut p: engine.pager.Pager) -> Option<Reader> needs { engine.disk.Disk } fails { Error } {
+priv fn open(step: engine.plan.Step, row: [engine.value.Value], mut p: engine.pager.Pager) -> Option<Reader> needs { engine.disk.Disk } fails { engine.eval.Error } {
     let .Some(search) = step.search else { return .Some(scan(step.table, mut p)?) }
     let key = search.key.eval(row) catch {
-        Error.Overflow | Error.Misuse { .. } => return .Some(scan(step.table, mut p)?)
+        engine.eval.Error.Overflow | engine.eval.Error.Misuse { .. } => return .Some(scan(step.table, mut p)?)
         e => fail e
     }
     // No comparison with `Null` is true.
@@ -261,7 +245,7 @@ priv fn open(step: engine.plan.Step, row: [engine.value.Value], mut p: engine.pa
 }
 
 /// Starts on all rows of a table.
-priv fn scan(t: engine.catalog.Table, mut p: engine.pager.Pager) -> Reader needs { engine.disk.Disk } fails { Error } {
+priv fn scan(t: engine.catalog.Table, mut p: engine.pager.Pager) -> Reader needs { engine.disk.Disk } fails { engine.eval.Error } {
     Reader { cursor: t.tree.scan(mut p, .None, .None) catch { e => fail .Schema(.Tree(e)) }, index: .None }
 }
 
@@ -291,7 +275,7 @@ priv fn bound(kind: engine.btree.KeyKind, v: engine.value.Value, is_after: bool)
     .Some(engine.btree.encode_row_id(near).to_vec())
 }
 
-priv fn all_hold(terms: [engine.eval.Expr], row: [engine.value.Value]) -> bool fails { Error } {
+priv fn all_hold(terms: [engine.eval.Expr], row: [engine.value.Value]) -> bool fails { engine.eval.Error } {
     for term in terms {
         if !term.holds(row)? { return false }
     }
@@ -299,7 +283,7 @@ priv fn all_hold(terms: [engine.eval.Expr], row: [engine.value.Value]) -> bool f
 }
 
 /// Reads every row and gives one for each group, as a grouped [[engine.plan.Plan]] expects it.
-priv fn read_groups(plan: engine.plan.Plan, grouping: engine.plan.Grouping, mut p: engine.pager.Pager) -> Vec<Vec<engine.value.Value>> needs { engine.disk.Disk } fails { Error } {
+priv fn read_groups(plan: engine.plan.Plan, grouping: engine.plan.Grouping, mut p: engine.pager.Pager) -> Vec<Vec<engine.value.Value>> needs { engine.disk.Disk } fails { engine.eval.Error } {
     let groups: Vec<Group> = []
     // Without keys there is one group even if there are no rows, and nothing reads its columns.
     if grouping.keys.is_empty() { groups.push(Group.new(grouping, Vec.filled(grouping.start, engine.value.Value.Null))) }
@@ -341,7 +325,7 @@ priv fn Total.new(f: engine.ast.AggregateFn) -> Total {
 }
 
 /// Counts in one more row.
-priv fn Total.add(mut t: Total, a: engine.eval.Aggregate, row: [engine.value.Value]) fails { Error } {
+priv fn Total.add(mut t: Total, a: engine.eval.Aggregate, row: [engine.value.Value]) fails { engine.eval.Error } {
     let v: engine.value.Value = if a.arg is .Some(e) { e.eval(row)? } else { .Int(1) }
     if v is .Null { return }
     t.count += 1
@@ -353,7 +337,7 @@ priv fn Total.add(mut t: Total, a: engine.eval.Aggregate, row: [engine.value.Val
     }
 }
 
-priv fn Total.finish(t: Total, f: engine.ast.AggregateFn) -> engine.value.Value fails { Error } {
+priv fn Total.finish(t: Total, f: engine.ast.AggregateFn) -> engine.value.Value fails { engine.eval.Error } {
     match f {
         .Count => .Int(t.count.to_i64())
         _ if t.count == 0 => .Null

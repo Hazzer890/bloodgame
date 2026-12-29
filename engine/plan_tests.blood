@@ -38,16 +38,16 @@ priv fn shop() -> engine.catalog.Catalog {
 }
 
 /// The plan of the statement `sql`, which must parse, with `|` between its lines.
-priv fn explained_statement(sql: str) -> str fails { engine.exec.Error } {
+priv fn explained_statement(sql: str) -> str fails { engine.eval.Error } {
     let script = engine.parser.parse(sql) ?? []
     assert script.len() == 1
     std.text.join(explain(shop(), script[0])?, "|")
 }
 
 /// The plan of `SELECT sql`.
-priv fn explained(sql: str) -> str fails { engine.exec.Error } { explained_statement("SELECT $sql")? }
+priv fn explained(sql: str) -> str fails { engine.eval.Error } { explained_statement("SELECT $sql")? }
 
-priv fn assert_plans(cases: [(str, str)]) needs { std.test.Asserts } fails { engine.exec.Error } {
+priv fn assert_plans(cases: [(str, str)]) needs { std.test.Asserts } fails { engine.eval.Error } {
     for (sql, want) in cases { std.test.assert_eq(sql, explained(sql)?, want) }
 }
 
@@ -127,10 +127,10 @@ test "later steps follow in the order they run" {
 }
 
 test "a plan is refused as its query would be" {
-    assert (try explained("nope FROM orders")) is .Err(engine.exec.Error.NoSuchColumn("nope"))
-    assert (try explained("* FROM nope")) is .Err(engine.exec.Error.Schema(.NoSuchTable("nope")))
-    assert (try explained("* FROM orders WHERE COUNT(*) > 1")) is .Err(engine.exec.Error.Misuse(_))
-    assert (try explained("* FROM orders LIMIT 'a'")) is .Err(engine.exec.Error.Misuse(_))
+    assert (try explained("nope FROM orders")) is .Err(engine.eval.Error.NoSuchColumn("nope"))
+    assert (try explained("* FROM nope")) is .Err(engine.eval.Error.Schema(.NoSuchTable("nope")))
+    assert (try explained("* FROM orders WHERE COUNT(*) > 1")) is .Err(engine.eval.Error.Misuse(_))
+    assert (try explained("* FROM orders LIMIT 'a'")) is .Err(engine.eval.Error.Misuse(_))
 }
 
 test "UPDATE and DELETE find rows as a SELECT does" {
@@ -142,15 +142,15 @@ test "UPDATE and DELETE find rows as a SELECT does" {
 }
 
 test "UPDATE is checked when planned" {
-    assert (try explained_statement("UPDATE nope SET id = 1")) is .Err(engine.exec.Error.Schema(.NoSuchTable("nope")))
-    assert (try explained_statement("UPDATE orders SET nope = 1")) is .Err(engine.exec.Error.NoSuchColumn("nope"))
-    assert (try explained_statement("UPDATE orders SET total = nope")) is .Err(engine.exec.Error.NoSuchColumn("nope"))
-    assert (try explained_statement("UPDATE orders SET total = 1, id = 2, TOTAL = 3")) is .Err(engine.exec.Error.Misuse(_))
-    assert (try explained_statement("UPDATE orders SET total = SUM(id)")) is .Err(engine.exec.Error.Misuse(_))
-    assert (try explained_statement("UPDATE orders SET total = 'a'")) is .Err(engine.exec.Error.Schema(.TypeMismatch { column: "total", want: .Real }))
-    assert (try explained_statement("UPDATE orders SET customer = total")) is .Err(engine.exec.Error.Schema(.TypeMismatch { column: "customer", want: .Integer }))
-    assert (try explained_statement("UPDATE orders SET id = 1 WHERE id = 'a'")) is .Err(engine.exec.Error.Misuse(_))
-    assert (try explained_statement("DELETE FROM orders WHERE 'a'")) is .Err(engine.exec.Error.Misuse(_))
+    assert (try explained_statement("UPDATE nope SET id = 1")) is .Err(engine.eval.Error.Schema(.NoSuchTable("nope")))
+    assert (try explained_statement("UPDATE orders SET nope = 1")) is .Err(engine.eval.Error.NoSuchColumn("nope"))
+    assert (try explained_statement("UPDATE orders SET total = nope")) is .Err(engine.eval.Error.NoSuchColumn("nope"))
+    assert (try explained_statement("UPDATE orders SET total = 1, id = 2, TOTAL = 3")) is .Err(engine.eval.Error.Misuse(_))
+    assert (try explained_statement("UPDATE orders SET total = SUM(id)")) is .Err(engine.eval.Error.Misuse(_))
+    assert (try explained_statement("UPDATE orders SET total = 'a'")) is .Err(engine.eval.Error.Schema(.TypeMismatch { column: "total", want: .Real }))
+    assert (try explained_statement("UPDATE orders SET customer = total")) is .Err(engine.eval.Error.Schema(.TypeMismatch { column: "customer", want: .Integer }))
+    assert (try explained_statement("UPDATE orders SET id = 1 WHERE id = 'a'")) is .Err(engine.eval.Error.Misuse(_))
+    assert (try explained_statement("DELETE FROM orders WHERE 'a'")) is .Err(engine.eval.Error.Misuse(_))
     assert explained_statement("UPDATE orders SET total = customer, customer = NULL")? == "SCAN orders"
 }
 
