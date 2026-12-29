@@ -185,8 +185,8 @@ test "checkpoint inside a transaction moves only committed pages" {
 
 test "failed checkpoint loses nothing" {
     provide { engine.disk.Disk.Memory } {
-        // Four page writes, then the sync.
-        for n in 1..=5 {
+        // Four page writes, the file's sync, then the log's.
+        for n in 1..=6 {
             // A power loss may keep the half-written file or lose it. The log is kept as it stands.
             for file_kept in [true, false] {
                 let path = "n$n-$file_kept.db"
@@ -483,8 +483,8 @@ priv fn open_changed(path: str) -> Pager needs { engine.disk.Disk } fails { Page
 test "rollback finishes a cut that failed with the commit" {
     provide { engine.disk.Disk.Memory } {
         let p = open_changed("a.db")?
-        // The log's first sync and the frame work, then the commit's sync and the cut fail.
-        provide { Faulty([.Works, .Works, .Fails, .Fails]) } {
+        // The frame works, then the commit's sync and the cut fail.
+        provide { Faulty([.Works, .Fails, .Fails]) } {
             assert (try p.commit()) is .Err(.Disk(_))
         }
         p.rollback()?
@@ -499,7 +499,7 @@ test "rollback makes a cut durable whose sync failed" {
     provide { engine.disk.Disk.Memory } {
         let p = open_changed("a.db")?
         // The commit's sync reaches the disk but reports failure, and the cut's sync does not.
-        provide { Faulty([.Works, .Works, .LandsThenFails, .Works, .Fails]) } {
+        provide { Faulty([.Works, .LandsThenFails, .Works, .Fails]) } {
             assert (try p.commit()) is .Err(.Disk(_))
         }
         p.rollback()?
@@ -512,7 +512,7 @@ test "rollback makes a cut durable whose sync failed" {
 test "rollback, checkpoint and close fail while the cut does" {
     provide { engine.disk.Disk.Memory } {
         let p = open_changed("a.db")?
-        provide { Faulty([.Works, .Works, .Fails, .Fails, .Fails, .Fails, .Works, .Fails, .Fails]) } {
+        provide { Faulty([.Works, .Fails, .Fails, .Fails, .Fails, .Works, .Fails, .Fails]) } {
             assert (try p.commit()) is .Err(.Disk(_))
             assert (try p.rollback()) is .Err(.Disk(_))
             assert (try p.checkpoint()) is .Err(.Disk(_))
@@ -527,7 +527,7 @@ test "rollback, checkpoint and close fail while the cut does" {
 test "close finishes a failed cut" {
     provide { engine.disk.Disk.Memory } {
         let p = open_changed("a.db")?
-        provide { Faulty([.Works, .Works, .Fails, .Fails]) } {
+        provide { Faulty([.Works, .Fails, .Fails]) } {
             assert (try p.commit()) is .Err(.Disk(_))
         }
         p.close()?
@@ -544,7 +544,7 @@ test "no run of disk failures revives a rollback or loses a commit" {
             for (retries, crashes) in [(true, true), (true, false), (false, true), (false, false)] {
                 let path = "n$n-$retries-$crashes.db"
                 let p = open_changed(path)?
-                let script: Vec<Outcome> = [.Works]
+                let script: Vec<Outcome> = []
                 let rest = n
                 for _ in 0..6 {
                     script.push(outcomes[rest % 3])
@@ -569,6 +569,63 @@ test "no run of disk failures revives a rollback or loses a commit" {
                 if expected is .Some(byte) { assert is_filled(mut again, PageId { n: 2 }, byte)? }
                 again.close()?
             }
+        }
+    }
+}
+
+test "a commit after a checkpoint that failed to empty the log survives crash" {
+    provide { engine.disk.Disk.Memory } {
+        let p = Pager.open("a.db", Options {})?
+        let ids = commit_pages(mut p, 1, 5)?
+        // Two pages and the file's sync work, then the log is emptied but the disk says it was not.
+        provide { Faulty([.Works, .Works, .Works, .LandsThenFails]) } {
+            assert (try p.checkpoint()) is .Err(.Disk(_))
+        }
+        p.begin()?
+        fill(mut p, ids[0], 6)?
+        p.commit()?
+        engine.disk.MemoryControl.crash()
+        let again = Pager.open("a.db", Options {})?
+        assert is_filled(mut again, ids[0], 6)?
+    }
+}
+
+test "no run of disk failures around a checkpoint revives a rollback or loses a commit" {
+    provide { engine.disk.Disk.Memory } {
+        let outcomes: Vec<Outcome> = [.Works, .Fails, .LandsThenFails]
+        for n in 0u64..729 {
+            let path = "n$n.db"
+            let p = Pager.open(path, Options {})?
+            let id = commit_pages(mut p, 1, 5)?[0]
+            // The first checkpoint's two pages, then every outcome of its three other calls and the
+            // three after those.
+            let script: Vec<Outcome> = [.Works, .Works]
+            let rest = n
+            for _ in 0..6 {
+                script.push(outcomes[rest % 3])
+                rest /= 3
+            }
+            let committed: u8 = 5
+            // What a crash may leave: the last commit, or one that failed and was not rolled back.
+            let allowed: Vec<u8> = [5]
+            provide { Faulty(move script) } {
+                for byte in [6u8, 7] {
+                    let _ = try p.checkpoint()
+                    if !p.in_transaction() { p.begin()? }
+                    fill(mut p, id, byte)?
+                    if (try p.commit()) is .Ok(_) {
+                        committed = byte
+                        allowed = [byte]
+                    } else if (try p.rollback()) is .Ok(_) {
+                        allowed = [committed]
+                    } else {
+                        allowed.push(byte)
+                    }
+                }
+            }
+            engine.disk.MemoryControl.crash()
+            let again = Pager.open(path, Options {})?
+            assert allowed.contains(again.read(id)?[0])
         }
     }
 }

@@ -74,11 +74,10 @@ pub fn Wal.read(log: Wal, page: u32, mut into: std.bytes.Bytes) -> bool needs { 
 /// Writes a frame after the last one. `commit` marks the end of a transaction, which `sync` then
 /// makes durable and visible to `read`. The first frame of a transaction finishes a cut that failed.
 pub fn Wal.append(mut log: Wal, page: u32, data: [u8], commit: bool) needs { engine.disk.Disk } fails { engine.disk.DiskError } {
+    // A cut has to last before new frames land. Otherwise a power loss could keep some old frames,
+    // and replaying those would undo commits already in the database file.
     if log.tail.is_empty() { log.discard_tail()? }
     let at = log.committed + log.tail.len()
-    // The cut made by `reset` has to last before new frames land. Otherwise a power loss could keep
-    // some old frames, and replaying those would undo commits already in the database file.
-    if at == 0 { engine.disk.Disk.sync(log.file)? }
     log.frame.clear()
     log.frame.push_u32_le(page)
     log.frame.push_u32_le(if commit { 1 } else { 0 })
@@ -91,8 +90,10 @@ pub fn Wal.append(mut log: Wal, page: u32, data: [u8], commit: bool) needs { eng
     log.checksum = checksum
 }
 
-/// Makes every frame durable. The last one must carry the commit marker.
+/// Makes every frame since the last commit durable. The last one must carry the commit marker. Does
+/// nothing if there are none.
 pub fn Wal.sync(mut log: Wal) needs { engine.disk.Disk } fails { engine.disk.DiskError } {
+    if log.tail.is_empty() { return }
     engine.disk.Disk.sync(log.file)?
     log.commit_tail()
     log.uncut = false
@@ -109,15 +110,17 @@ pub fn Wal.discard_tail(mut log: Wal) needs { engine.disk.Disk } fails { engine.
     log.uncut = false
 }
 
-/// Empties the log. Every image in it must already be durable in the database file. Losing the cut
-/// to a crash is harmless, since replaying the whole log again changes nothing.
+/// Empties the log for good. Every image in it must already be durable in the database file. A
+/// failure leaves the log empty with its cut unfinished. Losing that cut to a crash is harmless,
+/// since replaying the whole log again changes nothing.
 pub fn Wal.reset(mut log: Wal) needs { engine.disk.Disk } fails { engine.disk.DiskError } {
-    engine.disk.Disk.truncate(log.file, 0)?
+    // Forget the frames first. The disk may empty the file and still report a failure, and a frame
+    // written after the old ones would then sit behind a gap that replay cannot cross.
     log.latest.clear()
     log.committed = 0
     log.committed_checksum = 0
-    log.tail.clear()
-    log.checksum = 0
+    log.uncut = true
+    log.discard_tail()?
 }
 
 /// Takes in the next frame, or returns `false` if it is missing, short or fails its checksum.

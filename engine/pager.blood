@@ -251,7 +251,7 @@ pub fn Pager.free(mut p: Pager, id: PageId) fails { PagerError } {
 /// Copies every committed page from the log into the database file, then empties the log. An open
 /// transaction is unaffected.
 pub fn Pager.checkpoint(mut p: Pager) needs { engine.disk.Disk } fails { PagerError } {
-    // `reset` is not synced, so a power loss could bring back the log with a failed commit in it.
+    // A power loss while the log is emptied could bring all of it back, a failed commit included.
     p.log.discard_tail() catch { e => fail .Disk(e) }
     if p.log.is_empty() { return }
     for page in p.log.pages() {
