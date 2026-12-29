@@ -643,3 +643,66 @@ test "a log frame for a page the database lacks fails Corrupt" {
         }
     }
 }
+
+test "undo returns to the last mark" {
+    provide { engine.disk.Disk.Memory } {
+        let p = Pager.open("a.db", Options { cache_pages: 2 })?
+        let ids = commit_pages(mut p, 4, 1)?
+        p.begin()?
+        fill(mut p, ids[0], 2)?
+        p.free(ids[3])?
+        let kept = p.allocate()?
+        let count = p.page_count()
+
+        p.mark()
+        // Pages in each state: changed before the mark, unchanged, freed and new.
+        fill(mut p, ids[0], 3)?
+        fill(mut p, ids[0], 4)?
+        fill(mut p, ids[1], 3)?
+        p.free(ids[2])?
+        let _ = p.allocate()?
+        let _ = p.allocate()?
+        p.free(kept)?
+        p.undo()
+
+        assert p.in_transaction()
+        assert p.page_count() == count
+        assert is_filled(mut p, ids[0], 2)?
+        assert is_filled(mut p, ids[1], 1)?
+        assert is_filled(mut p, ids[2], 1)?
+        assert is_filled(mut p, kept, 0)?
+        // The free list is as it was too, so a new page comes from the end of the file.
+        assert p.allocate()?.n == count + 1
+        p.undo()
+        p.commit()?
+        engine.disk.MemoryControl.crash()
+
+        let again = Pager.open("a.db", Options {})?
+        assert again.page_count() == count
+        assert is_filled(mut again, ids[0], 2)?
+        assert is_filled(mut again, ids[1], 1)?
+        assert is_filled(mut again, ids[2], 1)?
+    }
+}
+
+test "undo without a mark returns to the start of the transaction" {
+    provide { engine.disk.Disk.Memory } {
+        let p = Pager.open("a.db", Options {})?
+        let ids = commit_pages(mut p, 1, 1)?
+        p.begin()?
+        fill(mut p, ids[0], 2)?
+        p.mark()
+        p.commit()?
+        p.begin()?
+        fill(mut p, ids[0], 3)?
+        p.undo()
+        assert is_filled(mut p, ids[0], 2)?
+        p.rollback()?
+        p.undo()
+        p.close()?
+
+        let again = Pager.open("a.db", Options {})?
+        again.undo()
+        assert is_filled(mut again, ids[0], 2)?
+    }
+}

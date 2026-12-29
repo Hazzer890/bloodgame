@@ -85,6 +85,11 @@ pub struct Pager {
     /// Every page the open transaction has changed. They reach the log only at commit, so rolling
     /// back is forgetting them.
     priv dirty: Map<u32, std.bytes.Bytes>
+    /// `header` at the last [[Pager.mark]].
+    priv marked: Header
+    /// What `dirty` had at the last [[Pager.mark]] for each page changed since, or `.None` for a page it
+    /// did not have.
+    priv before: Map<u32, Option<std.bytes.Bytes>>
     /// Committed pages, never one that is also in `dirty`.
     priv clean: cache.Lru<u32, std.bytes.Bytes>
 }
@@ -104,6 +109,8 @@ pub fn Pager.open(path: str, options: Options) -> Pager needs { engine.disk.Disk
         committed: header
         header
         dirty: Map.new()
+        marked: header
+        before: Map.new()
         clean: move clean
     }
     errdefer p.log.close()
@@ -149,10 +156,30 @@ pub fn Pager.close(move p: Pager) needs { engine.disk.Disk } fails { PagerError 
 pub fn Pager.begin(mut p: Pager) fails { PagerError } {
     if p.in_transaction { fail .InTransaction }
     p.in_transaction = true
+    p.mark()
 }
 
 /// Whether a transaction is open.
 pub fn Pager.in_transaction(p: Pager) -> bool { p.in_transaction }
+
+/// Makes this the point that [[Pager.undo]] returns to. `begin` does so too.
+pub fn Pager.mark(mut p: Pager) {
+    p.marked = p.header
+    p.before = Map.new()
+}
+
+/// Takes back every change since the last [[Pager.mark]] and leaves the transaction open. It never needs
+/// the disk, so it cannot fail. Outside a transaction it does nothing.
+pub fn Pager.undo(mut p: Pager) {
+    if !p.in_transaction { return }
+    for (page, image) in move std.mem.take(mut p.before).into_entries() {
+        match move image {
+            .Some(bytes) => p.dirty.insert(page, move bytes)
+            .None => { let _ = p.dirty.remove(page) }
+        }
+    }
+    p.header = p.marked
+}
 
 /// Makes the transaction's changes durable, all or none, and ends it. On failure the transaction
 /// stays open to be retried or rolled back. If the process stops before either succeeds, the next
@@ -210,6 +237,7 @@ pub fn Pager.read(mut p: Pager, id: PageId) -> [u8] needs { engine.disk.Disk } f
 pub fn Pager.write(mut p: Pager, id: PageId) -> [u8] needs { engine.disk.Disk } fails { PagerError } {
     if !p.in_transaction { fail .NoTransaction }
     p.check(id.n)?
+    p.remember(id.n)
     let at = match p.dirty.index_of_opt(id.n) {
         .Some(at) => at
         .None => {
@@ -283,8 +311,14 @@ priv fn Pager.fetch(p: Pager, page: u32) -> std.bytes.Bytes needs { engine.disk.
 
 /// Makes `bytes` the open transaction's content of `page`, whatever it held.
 priv fn Pager.replace(mut p: Pager, page: u32, move bytes: std.bytes.Bytes) {
+    p.remember(page)
     let _ = p.clean.remove(page)
     p.dirty.insert(page, move bytes)
+}
+
+/// Keeps what [[Pager.undo]] needs to restore `page`, before its first change since the mark.
+priv fn Pager.remember(mut p: Pager, page: u32) {
+    if !p.before.contains(page) { p.before.insert(page, p.dirty.get_cloned(page)) }
 }
 
 /// Where `page` starts in the database file.
