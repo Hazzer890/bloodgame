@@ -1,0 +1,7 @@
+Package {
+    name: "bloodgame"
+    version: "0.1.0"
+    entry: "bloodgame.main"
+    deps: [Dep { name: "engine" }]
+    caps: [.Fs, .Stdio]
+}

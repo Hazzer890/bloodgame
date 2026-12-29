@@ -1,0 +1,240 @@
+namespace engine.disk
+
+/// An open file. A plain id, so it can be copied freely. The layer that opened it owns the rest.
+@derive(Copy, Eq)
+pub struct File { priv id: u64 }
+
+/// Why a disk operation failed.
+@derive(Show)
+pub enum DiskError {
+    /// Nothing is at `path`, and the caller did not ask to create it.
+    NotFound { path: str }
+    /// Another holder has `path` open.
+    Locked { path: str }
+    /// Anything else the storage reported.
+    Io { path: str, detail: str }
+}
+
+/// The only way the engine reaches storage. Kept small, so a layer that wraps it stays short.
+pub service Disk {
+    /// Opens `path` under an exclusive lock. `create` makes a missing file and syncs its directory.
+    fn open(path: str, create: bool) -> File fails { DiskError }
+    /// Appends up to `len` bytes from `offset` to `into` and returns how many, short only at the
+    /// end of the file.
+    fn read_at(file: File, offset: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { DiskError }
+    /// Writes all of `data` at `offset`, filling any gap past the end of the file with zeros.
+    fn write_at(file: File, offset: u64, data: [u8]) fails { DiskError }
+    /// Returns once everything written so far would survive a power loss.
+    fn sync(file: File) fails { DiskError }
+    /// The length of the file in bytes.
+    fn size(file: File) -> u64 fails { DiskError }
+    /// Cuts the file to `len` bytes, or extends it with zeros.
+    fn truncate(file: File, len: u64) fails { DiskError }
+    /// Closes the file and drops its lock. Later calls on `file` fail.
+    fn close(file: File)
+}
+
+/// Lends what an open-file table holds for a `File`, or fails if it was closed or lost in a crash.
+priv fn opened<T: ?Discard>(slot: Option<T>) -> view T fails { DiskError } {
+    match slot {
+        .Some(entry) => entry
+        .None => fail .Io { path: "", detail: "file is not open" }
+    }
+}
+
+// Disk.Live
+
+priv linear struct HostFile {
+    priv fd: std.os.Fd
+    priv path: str
+}
+
+/// `Disk` on the host file system. Files still open when the layer ends are closed with it.
+pub layer Disk.Live: Disk needs { std.sys.Fs } {
+    /// Indexed by `File.id`. A closed slot is `.None`, and ids are never reused.
+    let files: Shared<Mutex<Vec<Option<HostFile>>>> = Shared.new_mutex(Vec.new_linear<Option<HostFile>>())
+    defer close_all(move files)
+
+    fn open(path: str, create: bool) -> File fails { DiskError } {
+        let host = open_host(path, create)?
+        Shared.with_mutex(files) { mut open =>
+            open.push_linear(.Some(move host))
+            File { id: open.len_linear() - 1 }
+        }
+    }
+    fn read_at(file: File, offset: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { DiskError } {
+        Shared.with_mutex(files) { mut open =>
+            let host = opened(open[file.id])?
+            std.sys.Fs.read_at(host.fd, offset, len, mut into) catch { e => fail disk_error(e, host.path) }
+        }
+    }
+    fn write_at(file: File, offset: u64, data: [u8]) fails { DiskError } {
+        Shared.with_mutex(files) { mut open =>
+            let host = opened(open[file.id])?
+            let _ = std.sys.Fs.write_at(host.fd, offset, data) catch { e => fail disk_error(e, host.path) }
+        }
+    }
+    fn sync(file: File) fails { DiskError } {
+        Shared.with_mutex(files) { mut open =>
+            let host = opened(open[file.id])?
+            std.sys.Fs.sync(host.fd, .Stable) catch { e => fail disk_error(e, host.path) }
+        }
+    }
+    fn size(file: File) -> u64 fails { DiskError } {
+        Shared.with_mutex(files) { mut open =>
+            let host = opened(open[file.id])?
+            std.sys.Fs.size(host.fd) catch { e => fail disk_error(e, host.path) }
+        }
+    }
+    fn truncate(file: File, len: u64) fails { DiskError } {
+        Shared.with_mutex(files) { mut open =>
+            let host = opened(open[file.id])?
+            std.sys.Fs.truncate(host.fd, len) catch { e => fail disk_error(e, host.path) }
+        }
+    }
+    fn close(file: File) {
+        Shared.with_mutex(files) { mut open => close_host(std.mem.replace(mut open[file.id], .None)) }
+    }
+}
+
+priv fn open_host(path: str, create: bool) -> HostFile needs { std.sys.Fs } fails { DiskError } {
+    try {
+        let fd = std.sys.Fs.open(path, if create { .ReadWriteCreate } else { .ReadWrite })?
+        errdefer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        if create {
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent_in(std.path.host_flavor(), path) ?? ""))?
+        }
+        HostFile { fd: move fd, path: path.clone() }
+    } catch {
+        e => fail disk_error(e, path)
+    }
+}
+
+priv fn close_host(move slot: Option<HostFile>) needs { std.sys.Fs } {
+    match move slot {
+        .Some(host) => {
+            let HostFile { fd, .. } = move host
+            std.sys.Fs.close_quiet(move fd)
+        }
+        .None => {}
+    }
+}
+
+priv fn close_all(move files: Shared<Mutex<Vec<Option<HostFile>>>>) needs { std.sys.Fs } {
+    Shared.release_mutex_with(move files) { move open =>
+        Vec.drain_with(move open) { move slot => close_host(move slot) }
+    }
+}
+
+priv fn disk_error(e: std.sys.IoError, path: str) -> DiskError {
+    match e.kind {
+        .NotFound => .NotFound(path.clone())
+        .WouldBlock => .Locked(path.clone())
+        _ => .Io { path: path.clone(), detail: e.kind.message() }
+    }
+}
+
+// Disk.Memory
+
+/// Test control for `Disk.Memory`, provided by the same layer.
+pub service MemoryControl {
+    /// Power loss: every file returns to its content at its last sync, and open files are lost.
+    fn crash()
+    /// Makes the `n`th `write_at` or `sync` from now fail with `DiskError.Io` and change nothing.
+    /// Calls after it succeed. `0` clears a pending failure.
+    fn fail_after(n: u64)
+    /// How many `write_at` calls have succeeded.
+    fn writes() -> u64
+}
+
+priv struct MemoryFile {
+    priv path: str
+    priv current: std.bytes.Bytes
+    /// The content at the last sync, which is what a crash leaves.
+    priv durable: std.bytes.Bytes
+}
+
+priv struct MemoryState {
+    priv files: Vec<MemoryFile>
+    /// Maps `File.id` to an index into `files`, or `.None` once closed. Ids are never reused.
+    priv open: Vec<Option<u64>>
+    /// Calls left until the injected failure, or `0` for none.
+    priv fail_in: u64 = 0
+    priv writes: u64 = 0
+}
+
+/// `Disk` in memory, fresh for each `provide`. `MemoryControl` drives its faults.
+pub layer Disk.Memory: Disk, MemoryControl {
+    let state: Shared<Mutex<MemoryState>> = Shared.new_mutex(MemoryState { files: [], open: [] })
+
+    fn open(path: str, create: bool) -> File fails { DiskError } {
+        Shared.with_mutex(state) { mut s =>
+            let at = s.files.find_index { f => f.path == path } ?? s.files.len()
+            if at == s.files.len() {
+                if !create { fail .NotFound(path.clone()) }
+                s.files.push(MemoryFile { path: path.clone(), current: std.bytes.Bytes.new(), durable: std.bytes.Bytes.new() })
+            }
+            if s.open.contains(.Some(at)) { fail .Locked(path.clone()) }
+            s.open.push(.Some(at))
+            File { id: s.open.len() - 1 }
+        }
+    }
+    fn read_at(file: File, offset: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { DiskError } {
+        Shared.with_mutex(state) { mut s =>
+            let bytes = s.files[opened(s.open[file.id])?].current.view_of()
+            let from = std.num.min(offset, bytes.len())
+            let count = std.num.min(len, bytes.len() - from)
+            into.push_bytes(bytes[from..from + count])
+            count
+        }
+    }
+    fn write_at(file: File, offset: u64, data: [u8]) fails { DiskError } {
+        Shared.with_mutex(state) { mut s =>
+            let at = opened(s.open[file.id])?
+            s.count_down(at)?
+            let end = offset + data.len()
+            if end > s.files[at].current.len() { s.files[at].current.resize(end, 0) }
+            s.files[at].current.copy_from_slice(offset, data, 0, data.len())
+            s.writes += 1
+        }
+    }
+    fn sync(file: File) fails { DiskError } {
+        Shared.with_mutex(state) { mut s =>
+            let at = opened(s.open[file.id])?
+            s.count_down(at)?
+            s.files[at].durable = s.files[at].current.clone()
+        }
+    }
+    fn size(file: File) -> u64 fails { DiskError } {
+        Shared.with_mutex(state) { mut s => s.files[opened(s.open[file.id])?].current.len() }
+    }
+    fn truncate(file: File, len: u64) fails { DiskError } {
+        Shared.with_mutex(state) { mut s =>
+            let at = opened(s.open[file.id])?
+            s.files[at].current.resize(len, 0)
+        }
+    }
+    fn close(file: File) {
+        Shared.with_mutex(state) { mut s => s.open[file.id] = .None }
+    }
+    fn crash() {
+        Shared.with_mutex(state) { mut s =>
+            for slot in mut s.open { slot = .None }
+            for f in mut s.files { f.current = f.durable.clone() }
+        }
+    }
+    fn fail_after(n: u64) {
+        Shared.with_mutex(state) { mut s => s.fail_in = n }
+    }
+    fn writes() -> u64 {
+        Shared.with_mutex(state) { mut s => s.writes }
+    }
+}
+
+/// Steps the pending failure, and fails when this call is the one it was set for.
+priv fn MemoryState.count_down(mut s: MemoryState, at: u64) fails { DiskError } {
+    if s.fail_in == 0 { return }
+    s.fail_in -= 1
+    if s.fail_in == 0 { fail .Io { path: s.files[at].path.clone(), detail: "injected failure" } }
+}

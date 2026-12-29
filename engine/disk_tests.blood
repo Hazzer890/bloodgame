@@ -1,0 +1,106 @@
+namespace engine.disk
+
+/// Up to `len` bytes of `file` from `offset`.
+priv fn read(file: File, offset: u64, len: u64) -> Vec<u8> needs { Disk } fails { DiskError } {
+    let bytes = std.bytes.Bytes.new()
+    let count = Disk.read_at(file, offset, len, mut bytes)?
+    assert count == bytes.len()
+    bytes.into_vec()
+}
+
+/// Everything in `file`.
+priv fn contents(file: File) -> Vec<u8> needs { Disk } fails { DiskError } {
+    read(file, 0, Disk.size(file)?)?
+}
+
+test "Memory: write then read round-trips" {
+    provide { Disk.Memory } {
+        let file = Disk.open("a.db", true)?
+        Disk.write_at(file, 4096, b"0123456789")?
+        assert read(file, 4096, 10)? == b"0123456789"
+        assert Disk.size(file)? == 4106
+    }
+}
+
+test "Memory: read past end is short" {
+    provide { Disk.Memory } {
+        let file = Disk.open("a.db", true)?
+        Disk.write_at(file, 0, b"0123456789")?
+        assert read(file, Disk.size(file)? - 3, 100)? == b"789"
+        assert read(file, 11, 100)?.is_empty()
+    }
+}
+
+test "Memory: truncate cuts and extends with zeros" {
+    provide { Disk.Memory } {
+        let file = Disk.open("a.db", true)?
+        Disk.write_at(file, 0, b"0123456789")?
+        Disk.truncate(file, 2)?
+        Disk.truncate(file, 4)?
+        assert contents(file)? == b"01\0\0"
+    }
+}
+
+test "Memory: crash drops unsynced writes" {
+    provide { Disk.Memory } {
+        let before = Disk.open("a.db", true)?
+        Disk.write_at(before, 0, b"A")?
+        Disk.sync(before)?
+        Disk.write_at(before, 0, b"BB")?
+        MemoryControl.crash()
+        assert (try Disk.size(before)) is .Err(.Io { .. })
+        let after = Disk.open("a.db", false)?
+        assert contents(after)? == b"A"
+    }
+}
+
+test "Memory: second open is Locked" {
+    provide { Disk.Memory } {
+        let first = Disk.open("a.db", true)?
+        assert (try Disk.open("a.db", true)) is .Err(.Locked(_))
+        Disk.close(first)
+        let _ = Disk.open("a.db", false)?
+    }
+}
+
+test "Memory: open missing without create is NotFound" {
+    provide { Disk.Memory } {
+        assert (try Disk.open("a.db", false)) is .Err(.NotFound(_))
+    }
+}
+
+test "Memory: fail_after(2) fails the second write" {
+    provide { Disk.Memory } {
+        let file = Disk.open("a.db", true)?
+        MemoryControl.fail_after(2)
+        Disk.write_at(file, 0, b"A")?
+        assert (try Disk.write_at(file, 0, b"B")) is .Err(.Io { .. })
+        assert contents(file)? == b"A"
+        Disk.write_at(file, 0, b"C")?
+        assert MemoryControl.writes() == 2
+        MemoryControl.fail_after(1)
+        MemoryControl.fail_after(0)
+        Disk.sync(file)?
+    }
+}
+
+test "Live: round-trips through a TempDir" {
+    provide { std.sys.Host, Disk.Live } {
+        let dir = std.r#test.TempDir.with_prefix("engine-disk")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("a.db")?
+        assert (try Disk.open(path, false)) is .Err(.NotFound(_))
+        let file = Disk.open(path, true)?
+        Disk.write_at(file, 4096, b"0123456789")?
+        Disk.sync(file)?
+        assert read(file, 4103, 100)? == b"789"
+        assert (try Disk.open(path, false)) is .Err(.Locked(_))
+        Disk.close(file)
+        let again = Disk.open(path, false)?
+        assert Disk.size(again)? == 4106
+        Disk.truncate(again, 0)?
+        assert Disk.size(again)? == 0
+        Disk.close(again)
+        assert (try Disk.size(again)) is .Err(.Io { .. })
+    }
+}
