@@ -178,7 +178,15 @@ test "precedence" {
 test "operators of one level group from the left" {
     assert expression("a - b + c")? == select(binary(.Add, binary(.Sub, column("a"), column("b")), column("c")))
     assert expression("a / b * c")? == select(binary(.Mul, binary(.Div, column("a"), column("b")), column("c")))
+    assert expression("a = b LIKE c")? == select(binary(.Like, binary(.Eq, column("a"), column("b")), column("c")))
     assert expression("a < b = c")? == select(binary(.Eq, binary(.Lt, column("a"), column("b")), column("c")))
+}
+
+test "ordering binds tighter than equality" {
+    assert expression("a = b < c")? == select(binary(.Eq, column("a"), binary(.Lt, column("b"), column("c"))))
+    assert expression("a LIKE b < c")? == select(binary(.Like, column("a"), binary(.Lt, column("b"), column("c"))))
+    assert expression("a < b IS NULL")? == select(.IsNull { e: Box.new(binary(.Lt, column("a"), column("b"))), negated: false })
+    assert expression("a < b + c")? == select(binary(.Lt, column("a"), binary(.Add, column("b"), column("c"))))
 }
 
 test "parentheses override precedence" {
@@ -238,10 +246,13 @@ test "numbers" {
 
 test "awkward text" {
     for sql in ["", "  \n", "-- hi", ";", " ; ;; -- hi\n ;"] { assert parse(sql)?.is_empty() }
+    assert parse("\u{FEFF}SELECT 1")? == [select(int(1))]
+    assert parse("\u{FEFF}")?.is_empty()
     for sql in ["select 1;", "SeLeCt 1", "\nSELECT -- one\n1 -- two"] { assert parse(sql)? == [select(int(1))] }
     assert expression("'it''s'")? == select(text("it's"))
     assert expression("''")? == select(text(""))
     assert expression("'naïve 日本'")? == select(text("naïve 日本"))
+    assert expression("'a\0b'")? == select(text("a\0b"))
     assert expression("'a;\n--b'")? == select(text("a;\n--b"))
 }
 
@@ -256,9 +267,17 @@ test "names" {
     // These have a meaning only in one place, and make common column names.
     assert expression("text")? == select(column("text"))
     assert expression("key")? == select(column("key"))
-    assert refusal("CREATE TABLE order (a TEXT)") == "1:14 expected a table name, found order"
-    assert refusal("SELECT a AS from") == "1:13 expected an alias, found from"
-    assert refusal("SELECT t.group FROM t") == "1:10 expected a column name, found group"
+}
+
+test "a reserved word needs double quotes to be a name" {
+    let cases = [
+        ("CREATE TABLE order (a TEXT)", "1:14 expected a table name, found the reserved word order, which needs double quotes to be a name")
+        ("SELECT a AS from", "1:13 expected an alias, found the reserved word from, which needs double quotes to be a name")
+        ("SELECT t.group FROM t", "1:10 expected a column name, found the reserved word group, which needs double quotes to be a name")
+        ("SELECT left FROM t", "1:8 expected an expression, found the reserved word left, which needs double quotes to be a name")
+        ("SELECT if", "1:8 expected an expression, found the reserved word if, which needs double quotes to be a name")
+    ]
+    for (sql, message) in cases { assert refusal(sql) == message }
 }
 
 test "errors carry line and column" {
@@ -272,10 +291,34 @@ test "errors carry line and column" {
         at: 33
         line: 3
         column: 14
-        message: "expected an expression, found FROM"
+        message: "expected an expression, found the reserved word FROM, which needs double quotes to be a name"
     })
     assert refusal("SELECT 1\r\nFROM") == "2:5 expected a table name, found the end of the text"
+    assert refusal("SELECT *\n\tFORM t") == "2:2 expected FROM, found FORM"
     assert refusal("SELECT\n") == "2:1 expected an expression, found the end of the text"
+}
+
+test "clauses have one order" {
+    assert refusal("SELECT a FROM t GROUP BY a WHERE b") == "1:28 expected ; or the end of the text, found WHERE"
+    assert refusal("SELECT a FROM t OFFSET 1") == "1:17 expected ; or the end of the text, found OFFSET"
+    assert refusal("SELECT a FROM t LIMIT") == "1:22 expected an expression, found the end of the text"
+}
+
+test "a list needs a comma or its end" {
+    assert refusal("INSERT INTO t VALUES (1 2)") == "1:25 expected , or ), found 2"
+    assert refusal("INSERT INTO t (a b) VALUES (1)") == "1:18 expected , or ), found b"
+    assert refusal("CREATE TABLE t (a TEXT b TEXT)") == "1:24 expected , or ), found b"
+}
+
+test "errors quote only the start of a long token" {
+    let digits = std.text.repeat("9", 1000)
+    let start = std.text.repeat("9", 40)
+    assert refusal("SELECT 1 $digits") == "1:10 expected ; or the end of the text, found $start..."
+    assert refusal("SELECT -$digits") == "1:9 -${start[1..]}... does not fit in a 64-bit INTEGER"
+    assert refusal("SELECT ${digits}x") == "1:8 $start... is not a number"
+    assert refusal("SELECT x$digits(1)") == "1:8 there is no function called x${start[1..]}..."
+    // Byte 40 falls inside a character.
+    assert refusal("DROP TABLE 'x${std.text.repeat("日", 100)}'") == "1:12 expected a table name, found 'x${std.text.repeat("日", 12)}..."
 }
 
 test "a statement ends at a semicolon or the end of the text" {
@@ -324,6 +367,18 @@ test "unsupported syntax is named" {
         ("CREATE TABLE t (a TEXT DEFAULT 'x')", "1:24 DEFAULT is not supported")
         ("CREATE TABLE t (a TEXT, FOREIGN KEY (a) REFERENCES u (b))", "1:25 FOREIGN KEY is not supported")
         ("CREATE TABLE t (a INTEGER REFERENCES u (b))", "1:27 FOREIGN KEY is not supported")
+        ("CREATE TABLE t (a TEXT, UNIQUE (a))", "1:25 UNIQUE is not supported")
+        ("CREATE TABLE t (a TEXT, CHECK (a))", "1:25 CHECK is not supported")
+        ("CREATE TABLE IF NOT EXISTS t (a TEXT)", "1:14 IF EXISTS is not supported")
+        ("DROP INDEX IF EXISTS i", "1:12 IF EXISTS is not supported")
+        ("SELECT a ISNULL FROM t", "1:10 ISNULL is not supported")
+        ("SELECT a NOTNULL FROM t", "1:10 NOTNULL is not supported")
+        ("SELECT * FROM a JOIN b USING (id)", "1:24 USING is not supported")
+        ("SELECT a LIKE b ESCAPE 'x'", "1:17 ESCAPE is not supported")
+        ("SELECT a FROM t ORDER BY a COLLATE NOCASE", "1:28 COLLATE is not supported")
+        ("WITH u AS (SELECT 1) SELECT * FROM u", "1:1 WITH is not supported")
+        ("SELECT * FROM a, b", "1:16 a comma between tables is not supported, use JOIN ... ON")
+        ("SELECT * FROM a JOIN b ON 1, c", "1:28 a comma between tables is not supported, use JOIN ... ON")
         ("CREATE INDEX i ON t (a, b)", "1:23 an index on several columns is not supported")
     ]
     for (sql, message) in cases { assert refusal(sql) == message }
@@ -368,7 +423,9 @@ test "any run of tokens parses or fails at a place in the text" (seed: u64) {
         }
         if (try parse(sql)) is .Err(e) {
             let before = sql[..e.at].clone()
-            assert before.split("\n").len() == e.line
+            let lines = before.split("\n")
+            assert e.line == lines.len()
+            assert e.column == lines[lines.len() - 1].len() + 1
             failures += 1
         }
     }

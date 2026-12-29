@@ -8,7 +8,8 @@ pub enum Statement {
     DropTable { name: str }
     CreateIndex { name: str, table: str, column: str }
     DropIndex { name: str }
-    /// Empty `columns` means every column, in the table's order.
+    /// Empty `columns` means every column, in the table's order. Rows may differ in length from
+    /// `columns` and from each other, since the parser does not compare them.
     Insert { table: str, columns: Vec<str>, rows: Vec<Vec<Expr>> }
     Select(Select)
     Update { table: str, sets: Vec<Assignment>, filter: Option<Expr> }
