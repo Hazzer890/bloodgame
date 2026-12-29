@@ -424,3 +424,165 @@ test "failed commit stays open to retry or roll back" {
         }
     }
 }
+
+/// What a `Disk.Faulty` call does.
+@derive(Copy, Eq, Show)
+priv enum Outcome {
+    Works
+    /// Changes nothing and fails.
+    Fails
+    /// Takes full effect, then fails.
+    LandsThenFails
+}
+
+/// A disk whose next `write_at`, `sync` and `truncate` calls go as `script` says, one entry each.
+/// Calls past the end of the script work.
+priv layer Faulty(move script: Vec<Outcome>): engine.disk.Disk needs { engine.disk.Disk } {
+    let calls: Shared<Mutex<u64>> = Shared.new_mutex(0)
+
+    fn write_at(file: engine.disk.File, offset: u64, data: [u8]) fails { engine.disk.DiskError } {
+        let outcome = next_outcome(script, calls)
+        if outcome != .Fails { engine.disk.Disk.write_at(file, offset, data)? }
+        outcome.finish()?
+    }
+    fn sync(file: engine.disk.File) fails { engine.disk.DiskError } {
+        let outcome = next_outcome(script, calls)
+        if outcome != .Fails { engine.disk.Disk.sync(file)? }
+        outcome.finish()?
+    }
+    fn truncate(file: engine.disk.File, len: u64) fails { engine.disk.DiskError } {
+        let outcome = next_outcome(script, calls)
+        if outcome != .Fails { engine.disk.Disk.truncate(file, len)? }
+        outcome.finish()?
+    }
+    ..
+}
+
+priv fn next_outcome(script: [Outcome], calls: Shared<Mutex<u64>>) -> Outcome {
+    Shared.with_mutex(calls) { mut n =>
+        n += 1
+        if n <= script.len() { script[n - 1] } else { .Works }
+    }
+}
+
+priv fn Outcome.finish(o: Outcome) fails { engine.disk.DiskError } {
+    if o != .Works { fail .Io { path: "", detail: "injected failure" } }
+}
+
+/// A database whose page 2 is committed as 5s and checkpointed, with an open transaction that has
+/// changed it to 6s.
+priv fn open_changed(path: str) -> Pager needs { engine.disk.Disk } fails { PagerError } {
+    let p = Pager.open(path, Options {})?
+    let ids = commit_pages(mut p, 1, 5)?
+    p.checkpoint()?
+    p.begin()?
+    fill(mut p, ids[0], 6)?
+    p
+}
+
+test "rollback finishes a cut that failed with the commit" {
+    provide { engine.disk.Disk.Memory } {
+        let p = open_changed("a.db")?
+        // The log's first sync and the frame work, then the commit's sync and the cut fail.
+        provide { Faulty([.Works, .Works, .Fails, .Fails]) } {
+            assert (try p.commit()) is .Err(.Disk(_))
+        }
+        p.rollback()?
+        assert is_filled(mut p, PageId { n: 2 }, 5)?
+        p.close()?
+        let again = Pager.open("a.db", Options {})?
+        assert is_filled(mut again, PageId { n: 2 }, 5)?
+    }
+}
+
+test "rollback makes a cut durable whose sync failed" {
+    provide { engine.disk.Disk.Memory } {
+        let p = open_changed("a.db")?
+        // The commit's sync reaches the disk but reports failure, and the cut's sync does not.
+        provide { Faulty([.Works, .Works, .LandsThenFails, .Works, .Fails]) } {
+            assert (try p.commit()) is .Err(.Disk(_))
+        }
+        p.rollback()?
+        engine.disk.MemoryControl.crash()
+        let again = Pager.open("a.db", Options {})?
+        assert is_filled(mut again, PageId { n: 2 }, 5)?
+    }
+}
+
+test "rollback, checkpoint and close fail while the cut does" {
+    provide { engine.disk.Disk.Memory } {
+        let p = open_changed("a.db")?
+        provide { Faulty([.Works, .Works, .Fails, .Fails, .Fails, .Fails, .Works, .Fails, .Fails]) } {
+            assert (try p.commit()) is .Err(.Disk(_))
+            assert (try p.rollback()) is .Err(.Disk(_))
+            assert (try p.checkpoint()) is .Err(.Disk(_))
+            assert (try p.rollback()) is .Err(.Disk(_))
+            assert p.in_transaction()
+            assert is_filled(mut p, PageId { n: 2 }, 6)?
+            assert (try p.close()) is .Err(.Disk(_))
+        }
+    }
+}
+
+test "close finishes a failed cut" {
+    provide { engine.disk.Disk.Memory } {
+        let p = open_changed("a.db")?
+        provide { Faulty([.Works, .Works, .Fails, .Fails]) } {
+            assert (try p.commit()) is .Err(.Disk(_))
+        }
+        p.close()?
+        let again = Pager.open("a.db", Options {})?
+        assert is_filled(mut again, PageId { n: 2 }, 5)?
+    }
+}
+
+test "no run of disk failures revives a rollback or loses a commit" {
+    provide { engine.disk.Disk.Memory } {
+        let outcomes: Vec<Outcome> = [.Works, .Fails, .LandsThenFails]
+        // Every outcome of the frame, the commit's sync, the cut and its sync, then two calls more.
+        for n in 0u64..729 {
+            for (retries, crashes) in [(true, true), (true, false), (false, true), (false, false)] {
+                let path = "n$n-$retries-$crashes.db"
+                let p = open_changed(path)?
+                let script: Vec<Outcome> = [.Works]
+                let rest = n
+                for _ in 0..6 {
+                    script.push(outcomes[rest % 3])
+                    rest /= 3
+                }
+                let expected: Option<u8> = .None
+                provide { Faulty(move script) } {
+                    if (try p.commit()) is .Ok(_) || retries && (try p.commit()) is .Ok(_) {
+                        expected = .Some(6)
+                    } else if (try p.rollback()) is .Ok(_) {
+                        expected = .Some(5)
+                    }
+                }
+                if crashes {
+                    engine.disk.MemoryControl.crash()
+                } else {
+                    // The disk works again, so closing settles a transaction left open.
+                    p.close()?
+                    expected = .Some(expected ?? 5)
+                }
+                let again = Pager.open(path, Options {})?
+                if expected is .Some(byte) { assert is_filled(mut again, PageId { n: 2 }, byte)? }
+                again.close()?
+            }
+        }
+    }
+}
+
+test "a log frame for a page the database lacks fails Corrupt" {
+    provide { engine.disk.Disk.Memory } {
+        for page in [0u32, 3, std.u32.MAX] {
+            let path = "p$page.db"
+            let p = Pager.open(path, Options {})?
+            let _ = commit_pages(mut p, 1, 5)?
+            p.log.append(page, Vec.filled(PAGE_SIZE, 6u8), true)?
+            p.log.sync()?
+            engine.disk.MemoryControl.crash()
+            assert (try { let _ = Pager.open(path, Options {})? }) is .Err(.Corrupt { .. })
+        }
+    }
+}

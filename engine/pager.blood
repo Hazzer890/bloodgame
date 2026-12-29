@@ -24,6 +24,10 @@
 /// | during a checkpoint               | a half-written file, and all its pages still in the log |
 /// | before the log's cut is durable   | the same pages in both places                           |
 ///
+/// A commit that fails may leave its frames in the log, where the next opening could take them for a
+/// commit. The log remembers this, and `commit`, `rollback`, `checkpoint` and `close` do not succeed
+/// until those frames are durably cut off.
+///
 /// Creating a database is a commit too, so a new file stays empty until its first checkpoint.
 namespace engine.pager
 
@@ -118,6 +122,9 @@ priv fn Pager.recover(mut p: Pager, path: str) needs { engine.disk.Disk } fails 
         for n in size / PAGE_SIZE + 1..=p.header.page_count.to_u64() {
             if !p.log.contains(n.to_u32()) { fail .Corrupt { page: n.to_u32(), what: "past the end of the file" } }
         }
+        for page in p.log.pages() {
+            if page == 0 || page > p.header.page_count { fail .Corrupt { page, what: "in the log but not in the database" } }
+        }
         p.committed = p.header
     }
     try {
@@ -129,8 +136,9 @@ priv fn Pager.recover(mut p: Pager, path: str) needs { engine.disk.Disk } fails 
     } catch { e => fail .Disk(e) }
 }
 
-/// Checkpoints and closes both files. An open transaction is rolled back. If the checkpoint fails,
-/// the files still close and the log keeps every commit for the next `open`.
+/// Checkpoints and closes both files. An open transaction is rolled back. On failure the files still
+/// close and the log keeps every commit for the next `open`, which may also find a transaction whose
+/// `commit` failed.
 pub fn Pager.close(move p: Pager) needs { engine.disk.Disk } fails { PagerError } {
     defer engine.disk.Disk.close(p.file)
     defer p.log.close()
@@ -146,9 +154,9 @@ pub fn Pager.begin(mut p: Pager) fails { PagerError } {
 /// Whether a transaction is open.
 pub fn Pager.in_transaction(p: Pager) -> bool { p.in_transaction }
 
-/// Makes the transaction's changes durable, all or none, and ends it. On failure they are taken back
-/// out of the log, and the transaction stays open to be retried or rolled back. If the disk refuses
-/// that too, the next `open` may find them committed.
+/// Makes the transaction's changes durable, all or none, and ends it. On failure the transaction
+/// stays open to be retried or rolled back. If the process stops before either succeeds, the next
+/// `open` may find the changes committed.
 pub fn Pager.commit(mut p: Pager) needs { engine.disk.Disk } fails { PagerError } {
     if !p.in_transaction { fail .NoTransaction }
     // Run after the append, a failed checkpoint would report a durable commit as failed.
@@ -173,9 +181,11 @@ priv fn Pager.log_changes(mut p: Pager) needs { engine.disk.Disk } fails { engin
     p.log.sync()?
 }
 
-/// Forgets the transaction's changes and ends it.
-pub fn Pager.rollback(mut p: Pager) fails { PagerError } {
+/// Forgets the transaction's changes and ends it. After a failed `commit` this may have to take them
+/// out of the log first. If the disk refuses, the transaction stays open to be rolled back again.
+pub fn Pager.rollback(mut p: Pager) needs { engine.disk.Disk } fails { PagerError } {
     if !p.in_transaction { fail .NoTransaction }
+    p.log.discard_tail() catch { e => fail .Disk(e) }
     p.dirty.clear()
     p.header = p.committed
     p.in_transaction = false
@@ -241,6 +251,8 @@ pub fn Pager.free(mut p: Pager, id: PageId) fails { PagerError } {
 /// Copies every committed page from the log into the database file, then empties the log. An open
 /// transaction is unaffected.
 pub fn Pager.checkpoint(mut p: Pager) needs { engine.disk.Disk } fails { PagerError } {
+    // `reset` is not synced, so a power loss could bring back the log with a failed commit in it.
+    p.log.discard_tail() catch { e => fail .Disk(e) }
     if p.log.is_empty() { return }
     for page in p.log.pages() {
         let bytes = p.fetch(page)?

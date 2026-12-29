@@ -34,10 +34,13 @@ pub struct Wal {
     /// The page in each frame after that, and the checksum they end on.
     priv tail: Vec<u32>
     priv checksum: u32 = 0
+    /// Whether the file may hold frames after the last commit. Only a durable cut or commit rules
+    /// them out, so this outlives `tail` when the disk refuses the cut.
+    priv uncut: bool = true
 }
 
-/// Opens or creates the log at `path` and replays it. Changes nothing in it: call `discard_tail`
-/// before the first `append`.
+/// Opens or creates the log at `path` and replays it. Changes nothing in it: a torn tail stays until
+/// `discard_tail` or the first `append`.
 pub fn Wal.open(path: str) -> Wal needs { engine.disk.Disk } fails { engine.disk.DiskError } {
     let file = engine.disk.Disk.open(path, true)?
     errdefer engine.disk.Disk.close(file)
@@ -69,8 +72,9 @@ pub fn Wal.read(log: Wal, page: u32, mut into: std.bytes.Bytes) -> bool needs { 
 }
 
 /// Writes a frame after the last one. `commit` marks the end of a transaction, which `sync` then
-/// makes durable and visible to `read`.
+/// makes durable and visible to `read`. The first frame of a transaction finishes a cut that failed.
 pub fn Wal.append(mut log: Wal, page: u32, data: [u8], commit: bool) needs { engine.disk.Disk } fails { engine.disk.DiskError } {
+    if log.tail.is_empty() { log.discard_tail()? }
     let at = log.committed + log.tail.len()
     // The cut made by `reset` has to last before new frames land. Otherwise a power loss could keep
     // some old frames, and replaying those would undo commits already in the database file.
@@ -81,6 +85,7 @@ pub fn Wal.append(mut log: Wal, page: u32, data: [u8], commit: bool) needs { eng
     log.frame.push_bytes(data)
     let checksum = std.hash.crc32c_from(log.checksum, log.frame)
     log.frame.push_u32_le(checksum)
+    log.uncut = true
     engine.disk.Disk.write_at(log.file, at * FRAME_SIZE, log.frame)?
     log.tail.push(page)
     log.checksum = checksum
@@ -90,14 +95,18 @@ pub fn Wal.append(mut log: Wal, page: u32, data: [u8], commit: bool) needs { eng
 pub fn Wal.sync(mut log: Wal) needs { engine.disk.Disk } fails { engine.disk.DiskError } {
     engine.disk.Disk.sync(log.file)?
     log.commit_tail()
+    log.uncut = false
 }
 
-/// Removes every frame after the last commit, for good.
+/// Removes every frame after the last commit, for good. Until this succeeds, those frames may replay
+/// as a commit, so call it again after a failure. Does nothing if there are none.
 pub fn Wal.discard_tail(mut log: Wal) needs { engine.disk.Disk } fails { engine.disk.DiskError } {
     log.tail.clear()
     log.checksum = log.committed_checksum
+    if !log.uncut { return }
     engine.disk.Disk.truncate(log.file, log.committed * FRAME_SIZE)?
     engine.disk.Disk.sync(log.file)?
+    log.uncut = false
 }
 
 /// Empties the log. Every image in it must already be durable in the database file. Losing the cut
