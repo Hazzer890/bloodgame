@@ -1,0 +1,475 @@
+/// Turns SQL text into [[engine.ast]] values, by recursive descent.
+///
+/// ```text
+/// script     = [ statement ] { ";" [ statement ] }
+/// statement  = [ "EXPLAIN" ] ( create | drop | insert | select | update | delete | transaction )
+/// create     = "CREATE" "TABLE" name "(" column { "," column } ")"
+///            | "CREATE" "INDEX" name "ON" name "(" name ")"
+/// column     = name ( "INTEGER" | "REAL" | "TEXT" ) { "PRIMARY" "KEY" | "NOT" "NULL" }
+/// drop       = "DROP" ( "TABLE" | "INDEX" ) name
+/// insert     = "INSERT" "INTO" name [ "(" name { "," name } ")" ] "VALUES" row { "," row }
+/// row        = "(" exprs ")"
+/// select     = "SELECT" item { "," item }
+///              [ "FROM" table { [ "INNER" ] "JOIN" table "ON" expr } ]
+///              [ "WHERE" expr ] [ "GROUP" "BY" exprs ] [ "ORDER" "BY" term { "," term } ]
+///              [ "LIMIT" expr [ "OFFSET" expr ] ]
+/// item       = "*" | expr [ alias ]
+/// table      = name [ alias ]
+/// alias      = [ "AS" ] name
+/// term       = expr [ "ASC" | "DESC" ]
+/// update     = "UPDATE" name "SET" name "=" expr { "," name "=" expr } [ "WHERE" expr ]
+/// delete     = "DELETE" "FROM" name [ "WHERE" expr ]
+/// transaction = ( "BEGIN" | "COMMIT" | "ROLLBACK" ) [ "TRANSACTION" ]
+///
+/// exprs      = expr { "," expr }
+/// expr       = and { "OR" and }
+/// and        = not { "AND" not }
+/// not        = "NOT" not | comparison
+/// comparison = sum { ( "=" | "==" | "!=" | "<>" | "<" | "<=" | ">" | ">=" ) sum
+///                  | [ "NOT" ] "LIKE" sum | "IS" [ "NOT" ] "NULL" }
+/// sum        = product { ( "+" | "-" ) product }
+/// product    = unary { ( "*" | "/" ) unary }
+/// unary      = "-" unary | number | string | "NULL" | "(" expr ")" | name [ "." name ]
+///            | "COUNT" "(" "*" ")" | ( "COUNT" | "SUM" | "MIN" | "MAX" | "AVG" ) "(" expr ")"
+/// ```
+///
+/// Words match in any ASCII case. A name is a bare word that is not a keyword, or anything in double
+/// quotes. Type names, aggregates, `KEY` and `TRANSACTION` are not keywords, so columns may be called
+/// `text` or `count`, as in SQLite. `NOT` may also begin the right side of any operator.
+namespace engine.parser
+
+/// How deep an expression may nest. Parsing recurses, so this keeps the stack bounded.
+priv const MAX_DEPTH: u64 = 200
+
+/// How many operators with a left side one expression may hold. A chain such as `a OR b OR c` nests to the
+/// left without any recursion here, but whatever walks the tree will recurse.
+priv const MAX_OPERATORS: u64 = 1000
+
+/// Words that cannot be bare names, besides those in [[UNSUPPORTED]].
+priv const KEYWORDS: [str; 35] = [
+    "AND", "AS", "ASC", "BEGIN", "BY", "COMMIT", "CREATE", "DELETE", "DESC", "DROP", "EXPLAIN", "FROM"
+    "GROUP", "INDEX", "INNER", "INSERT", "INTO", "IS", "JOIN", "LIKE", "LIMIT", "NOT", "NULL", "OFFSET"
+    "ON", "OR", "ORDER", "PRIMARY", "ROLLBACK", "SELECT", "SET", "TABLE", "UPDATE", "VALUES", "WHERE"
+]
+
+/// Keywords of SQL that this engine leaves out, and what each is part of. No rule accepts them, so
+/// they always end in [[Parser.expected]], which names the feature.
+priv const UNSUPPORTED: [(str, str); 23] = [
+    ("ALTER", "ALTER TABLE")
+    ("BETWEEN", "BETWEEN")
+    ("CASE", "CASE")
+    ("CHECK", "CHECK")
+    ("CROSS", "CROSS JOIN")
+    ("DEFAULT", "DEFAULT")
+    ("DISTINCT", "DISTINCT")
+    ("EXCEPT", "EXCEPT")
+    ("EXISTS", "EXISTS")
+    ("FOREIGN", "FOREIGN KEY")
+    ("FULL", "FULL JOIN")
+    ("HAVING", "HAVING")
+    ("IF", "IF EXISTS")
+    ("IN", "IN")
+    ("INTERSECT", "INTERSECT")
+    ("LEFT", "LEFT JOIN")
+    ("NATURAL", "NATURAL JOIN")
+    ("OUTER", "OUTER JOIN")
+    ("OVER", "a window function")
+    ("REFERENCES", "FOREIGN KEY")
+    ("RIGHT", "RIGHT JOIN")
+    ("UNION", "UNION")
+    ("UNIQUE", "UNIQUE")
+]
+
+/// The level of comparisons, `LIKE` and `IS NULL`. `NOT` takes an operand of this level.
+priv const COMPARISON: u64 = 3
+
+/// Every binary operator and its level. A higher level binds tighter.
+priv const OPERATORS: [(str, engine.ast.BinaryOp, u64); 15] = [
+    ("OR", .Or, 1)
+    ("AND", .And, 2)
+    ("=", .Eq, COMPARISON)
+    ("==", .Eq, COMPARISON)
+    ("!=", .Ne, COMPARISON)
+    ("<>", .Ne, COMPARISON)
+    ("<", .Lt, COMPARISON)
+    ("<=", .Le, COMPARISON)
+    (">", .Gt, COMPARISON)
+    (">=", .Ge, COMPARISON)
+    ("LIKE", .Like, COMPARISON)
+    ("+", .Add, 4)
+    ("-", .Sub, 4)
+    ("*", .Mul, 5)
+    ("/", .Div, 5)
+]
+
+priv const AGGREGATES: [(str, engine.ast.AggregateFn); 5] = [
+    ("COUNT", .Count), ("SUM", .Sum), ("MIN", .Min), ("MAX", .Max), ("AVG", .Avg)
+]
+
+/// SQL that could not be parsed, and the token that was at fault.
+@derive(Eq, Show)
+pub struct ParseError {
+    /// The byte offset of the token.
+    pub at: u64
+    /// Counts from 1.
+    pub line: u64
+    /// Counts bytes from the start of the line, from 1.
+    pub column: u64
+    pub message: str
+}
+
+/// The text, and the one token that the next rule looks at.
+@derive(Copy)
+priv struct Parser {
+    sql: view str
+    token: engine.lexer.Token
+    /// How many operands enclose the current one.
+    depth: u64 = 0
+    /// Operators with a left side so far in the outermost expression.
+    operators: u64 = 0
+}
+
+/// Parses a script: zero or more statements separated by `;`.
+pub fn parse(sql: str) -> Vec<engine.ast.Statement> fails { ParseError } {
+    let p = Parser { sql, token: engine.lexer.next_token(sql, 0) }
+    let script = []
+    loop {
+        while p.eat(";") {}
+        if p.token.kind is .End { return script }
+        script.push(if p.eat("EXPLAIN") { .Explain(Box.new(p.statement()?)) } else { p.statement()? })
+        if p.token.kind != .End && !p.at(";") { fail p.expected("; or the end of the text") }
+    }
+}
+
+priv fn Parser.statement(mut p: Parser) -> engine.ast.Statement fails { ParseError } {
+    if p.eat("SELECT") { return .Select(p.select()?) }
+    if p.eat("INSERT") { return p.insert()? }
+    if p.eat("UPDATE") { return p.update()? }
+    if p.eat("DELETE") {
+        p.expect("FROM")?
+        return .Delete { table: p.name("a table name")?, filter: p.filter()? }
+    }
+    if p.eat("CREATE") {
+        if p.eat("TABLE") { return p.create_table()? }
+        if p.eat("INDEX") { return p.create_index()? }
+        fail p.expected("TABLE or INDEX")
+    }
+    if p.eat("DROP") {
+        if p.eat("TABLE") { return .DropTable(p.name("a table name")?) }
+        if p.eat("INDEX") { return .DropIndex(p.name("an index name")?) }
+        fail p.expected("TABLE or INDEX")
+    }
+    let transaction: engine.ast.Statement = if p.eat("BEGIN") {
+        .Begin
+    } else if p.eat("COMMIT") {
+        .Commit
+    } else if p.eat("ROLLBACK") {
+        .Rollback
+    } else {
+        fail p.expected("a statement")
+    }
+    p.eat("TRANSACTION")
+    transaction
+}
+
+priv fn Parser.create_table(mut p: Parser) -> engine.ast.Statement fails { ParseError } {
+    let name = p.name("a table name")?
+    p.expect("(")?
+    let columns = p.list { mut p => p.column_definition()? }
+    p.expect(")")?
+    .CreateTable { name, columns }
+}
+
+priv fn Parser.column_definition(mut p: Parser) -> engine.catalog.Column fails { ParseError } {
+    let name = p.name("a column name")?
+    let kind: engine.value.ColumnType = if p.eat("INTEGER") {
+        .Integer
+    } else if p.eat("REAL") {
+        .Real
+    } else if p.eat("TEXT") {
+        .Text
+    } else {
+        fail p.expected("INTEGER, REAL or TEXT")
+    }
+    let column = engine.catalog.Column { name, kind }
+    loop {
+        if p.eat("PRIMARY") {
+            p.expect("KEY")?
+            column.primary_key = true
+        } else if p.eat("NOT") {
+            p.expect("NULL")?
+            column.not_null = true
+        } else {
+            return column
+        }
+    }
+}
+
+priv fn Parser.create_index(mut p: Parser) -> engine.ast.Statement fails { ParseError } {
+    let name = p.name("an index name")?
+    p.expect("ON")?
+    let table = p.name("a table name")?
+    p.expect("(")?
+    let column = p.name("a column name")?
+    if p.at(",") { fail p.refusal("an index on several columns is not supported") }
+    p.expect(")")?
+    .CreateIndex { name, table, column }
+}
+
+priv fn Parser.insert(mut p: Parser) -> engine.ast.Statement fails { ParseError } {
+    p.expect("INTO")?
+    let table = p.name("a table name")?
+    let columns = []
+    if p.eat("(") {
+        columns = p.list { mut p => p.name("a column name")? }
+        p.expect(")")?
+    }
+    p.expect("VALUES")?
+    let rows = p.list { mut p =>
+        p.expect("(")?
+        let row = p.exprs()?
+        p.expect(")")?
+        row
+    }
+    .Insert { table, columns, rows }
+}
+
+priv fn Parser.update(mut p: Parser) -> engine.ast.Statement fails { ParseError } {
+    let table = p.name("a table name")?
+    p.expect("SET")?
+    let sets = p.list { mut p =>
+        let column = p.name("a column name")?
+        p.expect("=")?
+        engine.ast.Assignment { column, value: p.expr()? }
+    }
+    .Update { table, sets, filter: p.filter()? }
+}
+
+priv fn Parser.select(mut p: Parser) -> engine.ast.Select fails { ParseError } {
+    let select = engine.ast.Select { items: p.list { mut p => p.select_item()? } }
+    if p.eat("FROM") {
+        select.from = .Some(p.table_ref()?)
+        while p.at("INNER") || p.at("JOIN") {
+            p.eat("INNER")
+            p.expect("JOIN")?
+            let table = p.table_ref()?
+            p.expect("ON")?
+            select.joins.push(engine.ast.Join { table, on: p.expr()? })
+        }
+    } else if p.at_name() {
+        // Most likely a misspelt FROM. Any clause that may come next is a keyword.
+        fail p.expected("FROM")
+    }
+    select.filter = p.filter()?
+    if p.eat("GROUP") {
+        p.expect("BY")?
+        select.group_by = p.exprs()?
+    }
+    if p.eat("ORDER") {
+        p.expect("BY")?
+        select.order_by = p.list { mut p =>
+            let e = p.expr()?
+            let descending = p.eat("DESC")
+            if !descending { p.eat("ASC") }
+            engine.ast.OrderTerm { e, descending }
+        }
+    }
+    if p.eat("LIMIT") {
+        select.limit = .Some(p.expr()?)
+        if p.eat("OFFSET") { select.offset = .Some(p.expr()?) }
+    }
+    select
+}
+
+priv fn Parser.select_item(mut p: Parser) -> engine.ast.SelectItem fails { ParseError } {
+    if p.eat("*") { return .Star }
+    .Expr { e: p.expr()?, alias: p.alias()? }
+}
+
+priv fn Parser.table_ref(mut p: Parser) -> engine.ast.TableRef fails { ParseError } {
+    if p.at("(") { fail p.refusal("a subquery or parenthesis in FROM is not supported") }
+    engine.ast.TableRef { name: p.name("a table name")?, alias: p.alias()? }
+}
+
+priv fn Parser.alias(mut p: Parser) -> Option<str> fails { ParseError } {
+    if p.eat("AS") || p.at_name() { .Some(p.name("an alias")?) } else { .None }
+}
+
+/// The optional `WHERE` clause.
+priv fn Parser.filter(mut p: Parser) -> Option<engine.ast.Expr> fails { ParseError } {
+    if p.eat("WHERE") { .Some(p.expr()?) } else { .None }
+}
+
+priv fn Parser.exprs(mut p: Parser) -> Vec<engine.ast.Expr> fails { ParseError } { p.list { mut p => p.expr()? } }
+
+priv fn Parser.expr(mut p: Parser) -> engine.ast.Expr fails { ParseError } {
+    if p.depth == 0 { p.operators = 0 }
+    p.operation(1)?
+}
+
+/// Parses an operand and every operator after it whose level is at least `level`.
+priv fn Parser.operation(mut p: Parser, level: u64) -> engine.ast.Expr fails { ParseError } {
+    let left = p.operand()?
+    loop {
+        if level <= COMPARISON && p.at("IS") {
+            p.step_operator()?
+            let negated = p.eat("NOT")
+            p.expect("NULL")?
+            left = .IsNull { e: Box.new(move left), negated }
+            continue
+        }
+        let negated = level <= COMPARISON && p.eat("NOT")
+        if negated && !p.at("LIKE") { fail p.expected("LIKE") }
+        let i = OPERATORS.find_index({ o => o.2 >= level && p.at(o.0) }) ?? return left
+        p.step_operator()?
+        let right = p.operation(OPERATORS[i].2 + 1)?
+        left = .Binary { op: OPERATORS[i].1, l: Box.new(move left), r: Box.new(move right) }
+        if negated { left = .Unary { op: .Not, e: Box.new(move left) } }
+    }
+}
+
+/// Steps past the current token as one more operator of the expression.
+priv fn Parser.step_operator(mut p: Parser) fails { ParseError } {
+    if p.operators == MAX_OPERATORS { fail p.refusal("the expression has more than $MAX_OPERATORS operators") }
+    p.operators += 1
+    p.advance()
+}
+
+/// Parses whatever can stand on one side of an operator. All recursion passes through here.
+priv fn Parser.operand(mut p: Parser) -> engine.ast.Expr fails { ParseError } {
+    if p.depth == MAX_DEPTH { fail p.refusal("the expression is nested more than $MAX_DEPTH deep") }
+    p.depth += 1
+    let e = p.operand_at_depth()?
+    p.depth -= 1
+    e
+}
+
+priv fn Parser.operand_at_depth(mut p: Parser) -> engine.ast.Expr fails { ParseError } {
+    if p.eat("NOT") { return .Unary { op: .Not, e: Box.new(p.operation(COMPARISON)?) } }
+    let negative = p.eat("-")
+    if p.at_integer() {
+        // The lowest INTEGER has no positive twin, so the sign is read with the digits.
+        let digits = if negative { "-${p.text()}" } else { p.text().to_owned() }
+        let i = std.num.parse_i64(digits) catch { _ => fail p.refusal("$digits does not fit in a 64-bit INTEGER") }
+        p.advance()
+        return .Literal(.Int(i))
+    }
+    if negative { return .Unary { op: .Neg, e: Box.new(p.operand()?) } }
+    if p.eat("(") {
+        if p.at("SELECT") { fail p.refusal("a subquery is not supported") }
+        let e = p.expr()?
+        p.expect(")")?
+        return e
+    }
+    if p.eat("NULL") { return .Literal(.Null) }
+    match p.token.kind {
+        .Number => {
+            let r = std.num.parse_f64(p.text()) catch { _ => fail p.refusal("${p.text()} is not a number") }
+            p.advance()
+            .Literal(.Real(r))
+        }
+        .Text => {
+            let s = engine.lexer.unquote(p.text())
+            p.advance()
+            .Literal(.Text(s))
+        }
+        _ => p.column_or_aggregate()?
+    }
+}
+
+priv fn Parser.column_or_aggregate(mut p: Parser) -> engine.ast.Expr fails { ParseError } {
+    let start = p.token
+    let name = p.name("an expression")?
+    if p.eat(".") { return .Column { table: .Some(name), name: p.name("a column name")? } }
+    if !p.at("(") { return .Column { table: .None, name } }
+    let .Some(i) = AGGREGATES.find_index({ a => a.0.eq_ignore_ascii_case(name) }) else {
+        fail p.refusal_at(start, "there is no function called $name")
+    }
+    let f = AGGREGATES[i].1
+    p.advance()
+    let arg: Option<Box<engine.ast.Expr>> = if f == .Count && p.eat("*") { .None } else { .Some(Box.new(p.expr()?)) }
+    p.expect(")")?
+    .Aggregate { f, arg }
+}
+
+/// Parses one or more items with commas between them.
+@inline
+priv fn Parser.list<T>(mut p: Parser, item: (mut Parser) -> T fails E) -> Vec<T> fails E {
+    let items = []
+    loop {
+        items.push(item(mut p)?)
+        if !p.eat(",") { return items }
+    }
+}
+
+/// Reads a name. `what` says in an error what it was to name.
+priv fn Parser.name(mut p: Parser, what: str) -> str fails { ParseError } {
+    if !p.at_name() { fail p.expected(what) }
+    let name = if p.token.kind is .Quoted { engine.lexer.unquote(p.text()) } else { p.text().to_owned() }
+    p.advance()
+    name
+}
+
+priv fn Parser.at_name(p: Parser) -> bool {
+    match p.token.kind {
+        .Quoted => true
+        .Word => !KEYWORDS.any({ k => p.at(k) }) && p.unsupported() is .None
+        _ => false
+    }
+}
+
+priv fn Parser.at_integer(p: Parser) -> bool {
+    p.token.kind is .Number && std.slice.all<u8>(p.text(), { c => std.text.is_ascii_digit(c) })
+}
+
+/// Whether the current token is this keyword or symbol.
+priv fn Parser.at(p: Parser, spelling: str) -> bool {
+    p.token.kind is .Word | .Symbol && p.text().eq_ignore_ascii_case(spelling)
+}
+
+/// Steps past `spelling` if it is the current token.
+priv fn Parser.eat(mut p: Parser, spelling: str) -> bool {
+    let found = p.at(spelling)
+    if found { p.advance() }
+    found
+}
+
+priv fn Parser.expect(mut p: Parser, spelling: str) fails { ParseError } {
+    if !p.eat(spelling) { fail p.expected(spelling) }
+}
+
+priv fn Parser.advance(mut p: Parser) { p.token = engine.lexer.next_token(p.sql, p.token.to) }
+
+/// The current token as it was written.
+priv fn Parser.text(p: Parser) -> view str { p.sql[p.token.from..p.token.to] }
+
+/// The feature that the current token belongs to, if it is one this engine leaves out.
+priv fn Parser.unsupported(p: Parser) -> Option<str> {
+    let i = UNSUPPORTED.find_index({ u => p.at(u.0) }) ?? return .None
+    .Some(UNSUPPORTED[i].1)
+}
+
+/// The error for a current token that no rule accepts, where `what` would have been right.
+priv fn Parser.expected(p: Parser, what: str) -> ParseError {
+    let found = p.text()
+    p.refusal(match p.token.kind {
+        .Unterminated => "this quote is never closed"
+        .Unknown => "unexpected character $found"
+        .End => "expected $what, found the end of the text"
+        _ => if p.unsupported() is .Some(feature) { "$feature is not supported" } else { "expected $what, found $found" }
+    })
+}
+
+/// An error at the current token.
+priv fn Parser.refusal(p: Parser, message: str) -> ParseError { p.refusal_at(p.token, message) }
+
+priv fn Parser.refusal_at(p: Parser, token: engine.lexer.Token, message: str) -> ParseError {
+    let before = p.sql[..token.from]
+    let line_start = std.bytes.rfind_byte(before, '\n').map({ move i => i + 1 }) ?? 0
+    ParseError {
+        at: token.from
+        line: std.bytes.count_byte(before, '\n') + 1
+        column: token.from - line_start + 1
+        message: message.clone()
+    }
+}

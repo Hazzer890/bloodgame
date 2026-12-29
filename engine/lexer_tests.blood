@@ -1,0 +1,54 @@
+namespace engine.lexer
+
+/// Every token before the end, written as `Kind text` with commas between.
+priv fn tokens(sql: str) -> str {
+    let found: Vec<str> = []
+    let token = next_token(sql, 0)
+    while token.kind != .End {
+        found.push("${token.kind} ${sql[token.from..token.to]}".replace("Kind.", ""))
+        token = next_token(sql, token.to)
+    }
+    std.text.join(found, ", ")
+}
+
+test "tokens are split by spelling" {
+    assert tokens("SELECT a.b1,_c") == "Word SELECT, Word a, Symbol ., Word b1, Symbol ,, Word _c"
+    assert tokens("naïve 日本") == "Word naïve, Word 日本"
+    assert tokens("(*);+-/") == "Symbol (, Symbol *, Symbol ), Symbol ;, Symbol +, Symbol -, Symbol /"
+}
+
+test "operators take the longest spelling" {
+    assert tokens("<=>=<>!===<>=") == "Symbol <=, Symbol >=, Symbol <>, Symbol !=, Symbol ==, Symbol <>, Symbol ="
+    assert tokens("a<-1") == "Word a, Symbol <, Symbol -, Number 1"
+}
+
+test "a number runs to the end of its word" {
+    assert tokens("1 2.5 .5 6. 1e9 1E+9 2.5e-3") == "Number 1, Number 2.5, Number .5, Number 6., Number 1e9, Number 1E+9, Number 2.5e-3"
+    assert tokens(".5") == "Number .5"
+    assert tokens("1+2 3-4") == "Number 1, Symbol +, Number 2, Number 3, Symbol -, Number 4"
+    assert tokens("12ab 1.2.3 1é") == "Number 12ab, Number 1.2.3, Number 1é"
+}
+
+test "white space and comments separate tokens" {
+    assert tokens(" \t\r\n") == ""
+    assert tokens("-- only a comment") == ""
+    assert tokens("a--b\nc -- d\r\n--\n--") == "Word a, Word c"
+    assert tokens("a - - b") == "Word a, Symbol -, Symbol -, Word b"
+}
+
+test "a doubled quote stays inside its token" {
+    assert tokens("'it''s' '' '''' \"a\"\"b\" ';--'") == "Text 'it''s', Text '', Text '''', Quoted \"a\"\"b\", Text ';--'"
+    assert unquote("'it''s'") == "it's"
+    assert unquote("''''") == "'"
+    assert unquote("''") == ""
+    assert unquote("\"a\"\"b's\"") == "a\"b's"
+}
+
+test "text that is no token gets a kind of its own" {
+    assert tokens("a 'b c") == "Word a, Unterminated 'b c"
+    assert tokens("'") == "Unterminated '"
+    assert tokens("'''") == "Unterminated '''"
+    assert tokens("\"b") == "Unterminated \"b"
+    assert tokens("@ a!b |") == "Unknown @, Word a, Unknown !, Word b, Unknown |"
+    assert tokens("a\0b") == "Word a, Unknown \0, Word b"
+}

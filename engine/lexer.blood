@@ -1,0 +1,99 @@
+/// Splits SQL text into tokens.
+namespace engine.lexer
+
+/// What a token is, as far as its spelling tells. The lexer knows no keywords, and it never fails:
+/// text that cannot be a token gets a kind that no grammar rule accepts.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// A keyword or a bare name.
+    Word
+    /// A name in double quotes.
+    Quoted
+    /// Starts like a number. It may still be malformed, such as `1.2.3` or `12ab`.
+    Number
+    /// A string in single quotes.
+    Text
+    /// An operator or punctuation.
+    Symbol
+    /// A quote with no partner, and everything after it.
+    Unterminated
+    /// A character that starts no token.
+    Unknown
+    /// The end of the text. This token is empty.
+    End
+}
+
+/// A token, as the byte range it takes up in the text.
+@derive(Copy, Eq, Show)
+pub struct Token {
+    pub kind: Kind
+    pub from: u64
+    pub to: u64
+}
+
+/// Finds the first token at or after byte `at`, past any white space and `--` comments.
+pub fn next_token(sql: str, at: u64) -> Token {
+    let from = skip_blanks(sql, at)
+    if from == sql.len() { return Token { kind: .End, from, to: from } }
+    let c = sql.byte(from)
+    let next = peek(sql, from + 1)
+    if c == '\'' || c == '"' { return quoted(sql, from) }
+    // A number may start with its point.
+    if std.text.is_ascii_digit(c) || (c == '.' && std.text.is_ascii_digit(next)) {
+        return Token { kind: .Number, from, to: number_end(sql, from) }
+    }
+    if is_word_byte(c) { return Token { kind: .Word, from, to: word_end(sql, from) } }
+    match (c, next) {
+        ('<', '=') | ('<', '>') | ('>', '=') | ('=', '=') | ('!', '=') => Token { kind: .Symbol, from, to: from + 2 }
+        ('(' | ')' | '*' | '+' | ',' | '-' | '.' | '/' | ';' | '<' | '=' | '>', _) => Token { kind: .Symbol, from, to: from + 1 }
+        _ => Token { kind: .Unknown, from, to: from + 1 }
+    }
+}
+
+/// The content of a `Text` or `Quoted` token: no outer quotes, and each doubled quote made one.
+pub fn unquote(token: str) -> str {
+    let quote = token[..1]
+    let content = token[1..token.len() - 1].clone()
+    content.replace("$quote$quote", quote)
+}
+
+priv fn skip_blanks(sql: str, at: u64) -> u64 {
+    loop (end = at) {
+        if std.text.is_ascii_space(peek(sql, end)) { continue(end + 1) }
+        if peek(sql, end) != '-' || peek(sql, end + 1) != '-' { break end }
+        continue(std.bytes.find_byte(sql, end, sql.len(), '\n'))
+    }
+}
+
+/// Reads the name or string whose opening quote is at `from`.
+priv fn quoted(sql: str, from: u64) -> Token {
+    let quote = sql.byte(from)
+    loop (at = from + 1) {
+        let close = std.bytes.find_byte(sql, at, sql.len(), quote)
+        if close == sql.len() { break Token { kind: .Unterminated, from, to: close } }
+        if peek(sql, close + 1) == quote { continue(close + 2) }
+        break Token { kind: if quote == '"' { .Quoted } else { .Text }, from, to: close + 1 }
+    }
+}
+
+/// Takes in all that is written against the number, so that `12ab` is one bad number and not a
+/// number and a name.
+priv fn number_end(sql: str, from: u64) -> u64 {
+    loop (end = word_end(sql, from + 1)) {
+        let signs_exponent = sql.byte(end - 1) is 'e' | 'E' && peek(sql, end) is '+' | '-'
+        if peek(sql, end) != '.' && !signs_exponent { break end }
+        continue(word_end(sql, end + 1))
+    }
+}
+
+priv fn word_end(sql: str, from: u64) -> u64 {
+    let end = from
+    while is_word_byte(peek(sql, end)) { end += 1 }
+    end
+}
+
+/// Whether `c` can be part of a bare name. As in SQLite, every byte of a non-ASCII character can.
+priv fn is_word_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c > 127 }
+
+/// The byte at `at`, or 0 past the end. No token but a quoted one holds a 0.
+priv fn peek(sql: str, at: u64) -> u8 { if at < sql.len() { sql.byte(at) } else { 0 } }

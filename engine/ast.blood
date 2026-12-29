@@ -1,0 +1,87 @@
+/// SQL as a tree. [[engine.parser.parse]] builds it. Names keep the case they were written in, and
+/// nothing here has been checked against a schema.
+namespace engine.ast
+
+@derive(Eq, Show)
+pub enum Statement {
+    CreateTable { name: str, columns: Vec<engine.catalog.Column> }
+    DropTable { name: str }
+    CreateIndex { name: str, table: str, column: str }
+    DropIndex { name: str }
+    /// Empty `columns` means every column, in the table's order.
+    Insert { table: str, columns: Vec<str>, rows: Vec<Vec<Expr>> }
+    Select(Select)
+    Update { table: str, sets: Vec<Assignment>, filter: Option<Expr> }
+    Delete { table: str, filter: Option<Expr> }
+    Begin
+    Commit
+    Rollback
+    /// Never holds another `Explain`.
+    Explain(Box<Statement>)
+}
+
+@derive(Eq, Show)
+pub struct Select {
+    pub items: Vec<SelectItem>
+    pub from: Option<TableRef> = .None
+    /// Inner joins, applied from left to right.
+    pub joins: Vec<Join> = []
+    pub filter: Option<Expr> = .None
+    pub group_by: Vec<Expr> = []
+    pub order_by: Vec<OrderTerm> = []
+    pub limit: Option<Expr> = .None
+    pub offset: Option<Expr> = .None
+}
+
+@derive(Eq, Show)
+pub enum SelectItem {
+    /// `*`, every column of every table.
+    Star
+    Expr { e: Expr, alias: Option<str> }
+}
+
+@derive(Eq, Show)
+pub struct TableRef {
+    pub name: str
+    pub alias: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct Join {
+    pub table: TableRef
+    pub on: Expr
+}
+
+@derive(Eq, Show)
+pub struct OrderTerm {
+    pub e: Expr
+    pub descending: bool = false
+}
+
+/// One `column = value` of an `UPDATE`.
+@derive(Eq, Show)
+pub struct Assignment {
+    pub column: str
+    pub value: Expr
+}
+
+@derive(Eq, Show)
+pub enum Expr {
+    Literal(engine.value.Value)
+    Column { table: Option<str>, name: str }
+    Unary { op: UnaryOp, e: Box<Expr> }
+    Binary { op: BinaryOp, l: Box<Expr>, r: Box<Expr> }
+    /// `IS NULL`, or `IS NOT NULL` when `negated`.
+    IsNull { e: Box<Expr>, negated: bool }
+    /// `COUNT(*)` is a `Count` with no `arg`. Every other aggregate has one.
+    Aggregate { f: AggregateFn, arg: Option<Box<Expr>> }
+}
+
+@derive(Copy, Eq, Show)
+pub enum UnaryOp { Neg, Not }
+
+@derive(Copy, Eq, Show)
+pub enum BinaryOp { Add, Sub, Mul, Div, Eq, Ne, Lt, Le, Gt, Ge, And, Or, Like }
+
+@derive(Copy, Eq, Show)
+pub enum AggregateFn { Count, Sum, Min, Max, Avg }

@@ -1,0 +1,376 @@
+namespace engine.parser
+
+priv fn int(n: i64) -> engine.ast.Expr { .Literal(.Int(n)) }
+
+priv fn text(s: str) -> engine.ast.Expr { .Literal(.Text(s.clone())) }
+
+priv fn column(name: str) -> engine.ast.Expr { .Column { table: .None, name: name.clone() } }
+
+priv fn column_of(table: str, name: str) -> engine.ast.Expr { .Column { table: .Some(table.clone()), name: name.clone() } }
+
+priv fn not(move e: engine.ast.Expr) -> engine.ast.Expr { .Unary { op: .Not, e: Box.new(move e) } }
+
+priv fn neg(move e: engine.ast.Expr) -> engine.ast.Expr { .Unary { op: .Neg, e: Box.new(move e) } }
+
+priv fn binary(op: engine.ast.BinaryOp, move l: engine.ast.Expr, move r: engine.ast.Expr) -> engine.ast.Expr {
+    .Binary { op, l: Box.new(move l), r: Box.new(move r) }
+}
+
+priv fn item(move e: engine.ast.Expr) -> engine.ast.SelectItem { .Expr { e: move e, alias: .None } }
+
+/// The statement `SELECT e`.
+priv fn select(move e: engine.ast.Expr) -> engine.ast.Statement {
+    .Select(engine.ast.Select { items: [item(move e)] })
+}
+
+/// Parses one expression.
+priv fn expression(sql: str) -> engine.ast.Statement fails { ParseError } {
+    let script = parse("SELECT $sql")?
+    assert script.len() == 1
+    script[0].clone()
+}
+
+/// How `sql` fails, as `line:column message`.
+priv fn refusal(sql: str) -> str {
+    match try parse(sql) {
+        .Ok(_) => "parsed"
+        .Err(e) => "${e.line}:${e.column} ${e.message}"
+    }
+}
+
+/// `middle`, with `times` copies of `before` and of `after` around it.
+priv fn nested(before: str, middle: str, after: str, times: u64) -> str {
+    "${std.text.repeat(before, times)}$middle${std.text.repeat(after, times)}"
+}
+
+test "create table" {
+    assert parse("CREATE TABLE People (id INTEGER PRIMARY KEY, name TEXT NOT NULL, height REAL)")? == [
+        .CreateTable { name: "People", columns: [
+            engine.catalog.Column { name: "id", kind: .Integer, primary_key: true }
+            engine.catalog.Column { name: "name", kind: .Text, not_null: true }
+            engine.catalog.Column { name: "height", kind: .Real }
+        ] }
+    ]
+    assert parse("CREATE TABLE t (a INTEGER NOT NULL PRIMARY KEY)")? == [
+        .CreateTable { name: "t", columns: [
+            engine.catalog.Column { name: "a", kind: .Integer, not_null: true, primary_key: true }
+        ] }
+    ]
+}
+
+test "drop table" { assert parse("DROP TABLE t")? == [.DropTable("t")] }
+
+test "create index" {
+    assert parse("CREATE INDEX by_name ON people (name)")? == [
+        .CreateIndex { name: "by_name", table: "people", column: "name" }
+    ]
+}
+
+test "drop index" { assert parse("DROP INDEX by_name")? == [.DropIndex("by_name")] }
+
+test "insert" {
+    assert parse("INSERT INTO t (a, b) VALUES (1, 'x'), (1 + 2, NULL)")? == [
+        .Insert { table: "t", columns: ["a", "b"], rows: [
+            [int(1), text("x")]
+            [binary(.Add, int(1), int(2)), .Literal(.Null)]
+        ] }
+    ]
+    assert parse("INSERT INTO t VALUES (1)")? == [.Insert { table: "t", columns: [], rows: [[int(1)]] }]
+}
+
+test "select with every clause" {
+    let sql = """
+        SELECT c.name, COUNT(*) AS orders
+        FROM customers c
+        JOIN orders AS o ON o.customer = c.id
+        INNER JOIN items ON items.id = o.item
+        WHERE o.total > 5
+        GROUP BY c.name, c.id
+        ORDER BY orders DESC, c.name ASC, 3
+        LIMIT 10 OFFSET 20
+        """
+    assert parse(sql)? == [.Select(engine.ast.Select {
+        items: [
+            item(column_of("c", "name"))
+            .Expr { e: .Aggregate { f: .Count, arg: .None }, alias: .Some("orders") }
+        ]
+        from: .Some(engine.ast.TableRef { name: "customers", alias: .Some("c") })
+        joins: [
+            engine.ast.Join {
+                table: engine.ast.TableRef { name: "orders", alias: .Some("o") }
+                on: binary(.Eq, column_of("o", "customer"), column_of("c", "id"))
+            }
+            engine.ast.Join {
+                table: engine.ast.TableRef { name: "items" }
+                on: binary(.Eq, column_of("items", "id"), column_of("o", "item"))
+            }
+        ]
+        filter: .Some(binary(.Gt, column_of("o", "total"), int(5)))
+        group_by: [column_of("c", "name"), column_of("c", "id")]
+        order_by: [
+            engine.ast.OrderTerm { e: column("orders"), descending: true }
+            engine.ast.OrderTerm { e: column_of("c", "name") }
+            engine.ast.OrderTerm { e: int(3) }
+        ]
+        limit: .Some(int(10))
+        offset: .Some(int(20))
+    })]
+}
+
+test "select with few clauses" {
+    assert parse("SELECT 1")? == [select(int(1))]
+    assert parse("SELECT *, a FROM t")? == [.Select(engine.ast.Select {
+        items: [.Star, item(column("a"))]
+        from: .Some(engine.ast.TableRef { name: "t" })
+    })]
+    assert parse("SELECT a x FROM t")? == parse("SELECT a AS x FROM t")?
+}
+
+test "update" {
+    assert parse("UPDATE t SET a = a + 1, b = 'x' WHERE id = 3")? == [
+        .Update {
+            table: "t"
+            sets: [
+                engine.ast.Assignment { column: "a", value: binary(.Add, column("a"), int(1)) }
+                engine.ast.Assignment { column: "b", value: text("x") }
+            ]
+            filter: .Some(binary(.Eq, column("id"), int(3)))
+        }
+    ]
+    assert parse("UPDATE t SET a = 1")? == [
+        .Update { table: "t", sets: [engine.ast.Assignment { column: "a", value: int(1) }], filter: .None }
+    ]
+}
+
+test "delete" {
+    assert parse("DELETE FROM t WHERE a = 1")? == [
+        .Delete { table: "t", filter: .Some(binary(.Eq, column("a"), int(1))) }
+    ]
+    assert parse("DELETE FROM t")? == [.Delete { table: "t", filter: .None }]
+}
+
+test "transactions" {
+    assert parse("BEGIN; COMMIT; ROLLBACK")? == [.Begin, .Commit, .Rollback]
+    assert parse("BEGIN TRANSACTION; COMMIT TRANSACTION; ROLLBACK TRANSACTION")? == [.Begin, .Commit, .Rollback]
+}
+
+test "explain" {
+    assert parse("EXPLAIN DELETE FROM t")? == [.Explain(Box.new(.Delete { table: "t", filter: .None }))]
+    assert refusal("EXPLAIN EXPLAIN SELECT 1") == "1:9 expected a statement, found EXPLAIN"
+}
+
+test "precedence" {
+    assert expression("1 + 2 * 3 = 7 AND NOT a OR b")? == select(binary(
+        .Or
+        binary(
+            .And
+            binary(.Eq, binary(.Add, int(1), binary(.Mul, int(2), int(3))), int(7))
+            not(column("a"))
+        )
+        column("b")
+    ))
+    assert expression("NOT a = b")? == select(not(binary(.Eq, column("a"), column("b"))))
+    assert expression("NOT NOT a")? == select(not(not(column("a"))))
+    assert expression("-a * b")? == select(binary(.Mul, neg(column("a")), column("b")))
+    assert expression("a = NOT b AND c")? == select(binary(.And, binary(.Eq, column("a"), not(column("b"))), column("c")))
+}
+
+test "operators of one level group from the left" {
+    assert expression("a - b + c")? == select(binary(.Add, binary(.Sub, column("a"), column("b")), column("c")))
+    assert expression("a / b * c")? == select(binary(.Mul, binary(.Div, column("a"), column("b")), column("c")))
+    assert expression("a < b = c")? == select(binary(.Eq, binary(.Lt, column("a"), column("b")), column("c")))
+}
+
+test "parentheses override precedence" {
+    assert expression("(1 + 2) * 3")? == select(binary(.Mul, binary(.Add, int(1), int(2)), int(3)))
+    assert expression("a - (b - c)")? == select(binary(.Sub, column("a"), binary(.Sub, column("b"), column("c"))))
+    assert expression("((a))")? == select(column("a"))
+}
+
+test "comparison spellings" {
+    let spellings: Vec<(str, engine.ast.BinaryOp)> = [
+        ("=", .Eq), ("==", .Eq), ("!=", .Ne), ("<>", .Ne), ("<", .Lt), ("<=", .Le), (">", .Gt), (">=", .Ge)
+    ]
+    for (spelling, op) in spellings {
+        assert expression("a $spelling b")? == select(binary(op, column("a"), column("b")))
+    }
+}
+
+test "like and is null" {
+    assert expression("a LIKE 'x%'")? == select(binary(.Like, column("a"), text("x%")))
+    assert expression("a NOT LIKE 'x%' AND b")? == select(binary(.And, not(binary(.Like, column("a"), text("x%"))), column("b")))
+    assert expression("a + 1 IS NULL")? == select(.IsNull { e: Box.new(binary(.Add, column("a"), int(1))), negated: false })
+    assert expression("NOT a IS NOT NULL")? == select(not(.IsNull { e: Box.new(column("a")), negated: true }))
+    assert refusal("SELECT a NOT 5") == "1:14 expected LIKE, found 5"
+    assert refusal("SELECT a IS 5") == "1:13 expected NULL, found 5"
+}
+
+test "aggregates" {
+    let names: Vec<(str, engine.ast.AggregateFn)> = [
+        ("COUNT", .Count), ("sum", .Sum), ("Min", .Min), ("MAX", .Max), ("avg", .Avg)
+    ]
+    for (name, f) in names {
+        assert expression("$name(a + 1)")? == select(.Aggregate { f, arg: .Some(Box.new(binary(.Add, column("a"), int(1)))) })
+    }
+    assert expression("count(*)")? == select(.Aggregate { f: .Count, arg: .None })
+    assert expression("count")? == select(column("count"))
+    assert refusal("SELECT SUM(*)") == "1:12 expected an expression, found *"
+    assert refusal("SELECT upper(a)") == "1:8 there is no function called upper"
+}
+
+test "numbers" {
+    assert expression("9223372036854775807")? == select(int(std.i64.MAX))
+    assert expression("-9223372036854775808")? == select(int(std.i64.MIN))
+    assert expression("a - 1")? == select(binary(.Sub, column("a"), int(1)))
+    assert expression("a - -1")? == select(binary(.Sub, column("a"), int(-1)))
+    assert expression("-(1)")? == select(neg(int(1)))
+    let reals: Vec<(str, f64)> = [("1.0", 1.0), (".5", 0.5), ("2.", 2.0), ("1e3", 1000.0), ("2.5E-1", 0.25)]
+    for (spelling, r) in reals {
+        assert expression(spelling)? == select(.Literal(.Real(r)))
+        assert expression("-$spelling")? == select(neg(.Literal(.Real(r))))
+    }
+    assert refusal("SELECT 9223372036854775808") == "1:8 9223372036854775808 does not fit in a 64-bit INTEGER"
+    assert refusal("SELECT -9223372036854775809") == "1:9 -9223372036854775809 does not fit in a 64-bit INTEGER"
+    for spelling in ["1.2.3", "12ab", "1e", "1e+", "1_000", "0x10", "1é"] {
+        assert refusal("SELECT $spelling") == "1:8 $spelling is not a number"
+    }
+}
+
+test "awkward text" {
+    for sql in ["", "  \n", "-- hi", ";", " ; ;; -- hi\n ;"] { assert parse(sql)?.is_empty() }
+    for sql in ["select 1;", "SeLeCt 1", "\nSELECT -- one\n1 -- two"] { assert parse(sql)? == [select(int(1))] }
+    assert expression("'it''s'")? == select(text("it's"))
+    assert expression("''")? == select(text(""))
+    assert expression("'naïve 日本'")? == select(text("naïve 日本"))
+    assert expression("'a;\n--b'")? == select(text("a;\n--b"))
+}
+
+test "names" {
+    assert expression("naïve")? == select(column("naïve"))
+    assert expression("\"Select\"")? == select(column("Select"))
+    assert expression("\"two \"\"words\"\"\".\"a.b\"")? == select(column_of("two \"words\"", "a.b"))
+    assert parse("SELECT 1 FROM t \"left\"")? == [.Select(engine.ast.Select {
+        items: [item(int(1))]
+        from: .Some(engine.ast.TableRef { name: "t", alias: .Some("left") })
+    })]
+    // These have a meaning only in one place, and make common column names.
+    assert expression("text")? == select(column("text"))
+    assert expression("key")? == select(column("key"))
+    assert refusal("CREATE TABLE order (a TEXT)") == "1:14 expected a table name, found order"
+    assert refusal("SELECT a AS from") == "1:13 expected an alias, found from"
+    assert refusal("SELECT t.group FROM t") == "1:10 expected a column name, found group"
+}
+
+test "errors carry line and column" {
+    assert (try parse("SELECT * FORM t")) == .Err(ParseError {
+        at: 9
+        line: 1
+        column: 10
+        message: "expected FROM, found FORM"
+    })
+    assert (try parse("SELECT 1;\n-- 日本\nSELECT 'é', FROM t")) == .Err(ParseError {
+        at: 33
+        line: 3
+        column: 14
+        message: "expected an expression, found FROM"
+    })
+    assert refusal("SELECT 1\r\nFROM") == "2:5 expected a table name, found the end of the text"
+    assert refusal("SELECT\n") == "2:1 expected an expression, found the end of the text"
+}
+
+test "a statement ends at a semicolon or the end of the text" {
+    assert parse("SELECT 1; SELECT 2;")? == [select(int(1)), select(int(2))]
+    assert refusal("SELECT 1 SELECT 2") == "1:10 expected ; or the end of the text, found SELECT"
+    assert refusal("DROP TABLE t DROP TABLE u") == "1:14 expected ; or the end of the text, found DROP"
+    assert refusal("DELETE FROM t WHERE a = 1 )") == "1:27 expected ; or the end of the text, found )"
+    assert refusal("COMMIT 1") == "1:8 expected ; or the end of the text, found 1"
+    assert refusal("hello") == "1:1 expected a statement, found hello"
+}
+
+test "text that is no token" {
+    assert refusal("SELECT 'abc") == "1:8 this quote is never closed"
+    assert refusal("SELECT 1 '") == "1:10 this quote is never closed"
+    assert refusal("'") == "1:1 this quote is never closed"
+    assert refusal("SELECT a FROM \"t\n") == "1:15 this quote is never closed"
+    assert refusal("SELECT 1 @ 2") == "1:10 unexpected character @"
+    assert refusal("SELECT a ! b") == "1:10 unexpected character !"
+    assert refusal("SELECT 1; #") == "1:11 unexpected character #"
+}
+
+test "unsupported syntax is named" {
+    let cases = [
+        ("SELECT * FROM a LEFT JOIN b ON 1", "1:17 LEFT JOIN is not supported")
+        ("SELECT * FROM a RIGHT JOIN b ON 1", "1:17 RIGHT JOIN is not supported")
+        ("SELECT * FROM a OUTER JOIN b ON 1", "1:17 OUTER JOIN is not supported")
+        ("SELECT * FROM a FULL JOIN b ON 1", "1:17 FULL JOIN is not supported")
+        ("SELECT * FROM a CROSS JOIN b", "1:17 CROSS JOIN is not supported")
+        ("SELECT * FROM a x NATURAL JOIN b", "1:19 NATURAL JOIN is not supported")
+        ("SELECT (SELECT 1)", "1:9 a subquery is not supported")
+        ("SELECT * FROM (SELECT 1)", "1:15 a subquery or parenthesis in FROM is not supported")
+        ("SELECT * FROM (a", "1:15 a subquery or parenthesis in FROM is not supported")
+        ("SELECT * FROM t WHERE EXISTS (SELECT 1)", "1:23 EXISTS is not supported")
+        ("ALTER TABLE t ADD c TEXT", "1:1 ALTER TABLE is not supported")
+        ("SELECT 1 UNION SELECT 2", "1:10 UNION is not supported")
+        ("SELECT a FROM t GROUP BY a HAVING a > 1", "1:28 HAVING is not supported")
+        ("select distinct a from t", "1:8 DISTINCT is not supported")
+        ("SELECT COUNT(DISTINCT a) FROM t", "1:14 DISTINCT is not supported")
+        ("SELECT a IN (1, 2)", "1:10 IN is not supported")
+        ("SELECT a NOT IN (1, 2)", "1:14 IN is not supported")
+        ("SELECT a BETWEEN 1 AND 2", "1:10 BETWEEN is not supported")
+        ("SELECT CASE WHEN a THEN 1 END", "1:8 CASE is not supported")
+        ("SELECT SUM(a) OVER (ORDER BY a) FROM t", "1:15 a window function is not supported")
+        ("CREATE TABLE t (a TEXT UNIQUE)", "1:24 UNIQUE is not supported")
+        ("CREATE UNIQUE INDEX i ON t (a)", "1:8 UNIQUE is not supported")
+        ("CREATE TABLE t (a TEXT DEFAULT 'x')", "1:24 DEFAULT is not supported")
+        ("CREATE TABLE t (a TEXT, FOREIGN KEY (a) REFERENCES u (b))", "1:25 FOREIGN KEY is not supported")
+        ("CREATE TABLE t (a INTEGER REFERENCES u (b))", "1:27 FOREIGN KEY is not supported")
+        ("CREATE INDEX i ON t (a, b)", "1:23 an index on several columns is not supported")
+    ]
+    for (sql, message) in cases { assert refusal(sql) == message }
+}
+
+test "nesting is capped" {
+    let last = MAX_DEPTH - 1
+    for (before, after) in [("(", ")"), ("NOT ", ""), ("- ", ""), ("COUNT(", ")"), ("1 + (", ")"), ("1 OR 1 AND 1 = 1 + 1 * (", ")")] {
+        assert parse("SELECT ${nested(before, "a", after, last)}")?.len() == 1
+        for times in [MAX_DEPTH, 100_000] {
+            assert refusal("SELECT ${nested(before, "a", after, times)}").ends_with("the expression is nested more than 200 deep")
+        }
+    }
+    assert refusal("SELECT ${nested("(", "a", ")", MAX_DEPTH)}") == "1:208 the expression is nested more than 200 deep"
+}
+
+test "a chain of operators is capped" {
+    assert parse("SELECT a${std.text.repeat(" OR a", MAX_OPERATORS)}")?.len() == 1
+    for times in [MAX_OPERATORS + 1, 100_000] {
+        assert refusal("SELECT a${std.text.repeat(" OR a", times)}") == "1:5010 the expression has more than 1000 operators"
+    }
+    assert refusal("SELECT a${std.text.repeat(" IS NULL", 100_000)}").ends_with("the expression has more than 1000 operators")
+    // Each expression has its own count.
+    let half = "a${std.text.repeat(" + a", MAX_OPERATORS / 2 + 1)}"
+    assert parse("SELECT $half, $half")?.len() == 1
+    assert refusal("SELECT ($half) * ($half)").ends_with("the expression has more than 1000 operators")
+}
+
+test "any run of tokens parses or fails at a place in the text" (seed: u64) {
+    let pieces = [
+        "SELECT", "FROM", "WHERE", "CREATE TABLE", "INSERT INTO", "VALUES", "UPDATE", "SET", "NOT", "LIKE", "IS", "NULL"
+        "AND", "JOIN", "ON", "COUNT", "a", "é", "\"q\"", "'s'", "'", "\"", "1", "1.5", "9e", "(", ")", ",", ".", ";", "*"
+        "-", "=", "<", "!", "\n", "--"
+    ]
+    let tape = std.tape.fresh(seed)
+    let failures: u64 = 0
+    for _ in 0..2000 {
+        let sql = ""
+        for _ in 0..tape.pick(12) {
+            sql.push(pieces[tape.pick(pieces.len())])
+            if tape.pick(4) > 0 { sql.push(" ") }
+        }
+        if (try parse(sql)) is .Err(e) {
+            let before = sql[..e.at].clone()
+            assert before.split("\n").len() == e.line
+            failures += 1
+        }
+    }
+    assert failures > 0 && failures < 2000
+}
