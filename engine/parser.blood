@@ -393,6 +393,7 @@ priv fn Parser.column_or_aggregate(mut p: Parser) -> engine.ast.Expr fails { Err
 }
 
 /// Parses one or more items with commas between them.
+// Only an inlined function lets a failure in `item` leave the caller directly.
 @inline
 priv fn Parser.list<T>(mut p: Parser, item: (mut Parser) -> T fails E) -> Vec<T> fails E {
     let items = []

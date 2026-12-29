@@ -237,6 +237,7 @@ pub fn Pager.page_count(p: Pager) -> u32 { p.header.page_count }
 pub fn Pager.read(mut p: Pager, id: PageId) -> [u8] needs { engine.disk.Disk } fails { Error } {
     p.check(id.n)?
     if p.dirty.get_view(id.n) is .Some(bytes) { return bytes.view_of() }
+    // `put` lends nothing back, so a page that had to be fetched is lent on the second pass.
     loop {
         if p.clean.promote(id.n) && p.clean.peek_view(id.n) is .Some(bytes) { return bytes.view_of() }
         let bytes = p.fetch(id.n)?
@@ -250,6 +251,7 @@ pub fn Pager.write(mut p: Pager, id: PageId) -> [u8] needs { engine.disk.Disk } 
     if !p.in_transaction { fail .NoTransaction }
     p.check(id.n)?
     p.remember(id.n)
+    // A `Map` lends a value for writing only as part of all its values, so this needs the place and not the key.
     let at = match p.dirty.index_of_opt(id.n) {
         .Some(at) => at
         .None => {

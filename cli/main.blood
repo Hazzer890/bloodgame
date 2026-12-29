@@ -92,6 +92,7 @@ priv fn run_script(mut db: engine.database.Database, sql: str, csv: bool) -> u8 
         execute(mut db, sql, 0, csv)?
         0
     } catch {
+        // Only a last `_` arm may pass a failure on with `?`.
         std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
         e => report(bloodgame.message.text(e))
     }
@@ -122,6 +123,7 @@ priv fn run_input(mut db: engine.database.Database, csv: bool, is_terminal: bool
             pending.push_line(line)
             if pending.state is .Complete { execute(mut db, pending.sql, pending.lines_before, csv)? }
         } catch {
+            // Only a last `_` arm may pass a failure on with `?`.
             std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
             e => {
                 code = report(bloodgame.message.text(e))

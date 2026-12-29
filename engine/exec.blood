@@ -237,6 +237,7 @@ priv fn open(step: engine.plan.Step, row: [engine.value.Value], mut p: engine.pa
         _ => .None
     }
     try {
+        // An `Option<Vec<u8>>` does not lend an `Option<[u8]>`, so each case makes its own call.
         let cursor = if hi is .Some(end) { tree.scan(mut p, .Some(lo), .Some(end))? } else { tree.scan(mut p, .Some(lo), .None)? }
         .Some(Reader { cursor, index })
     } catch { e => fail .Schema(.Tree(e)) }
@@ -285,7 +286,8 @@ priv fn read_groups(plan: engine.plan.Plan, grouping: engine.plan.Grouping, mut 
     let groups: Vec<Group> = []
     // Without keys there is one group even if there are no rows, and nothing reads its columns.
     if grouping.keys.is_empty() { groups.push(Group.new(grouping, Vec.filled(grouping.start, engine.value.Value.Null))) }
-    // Each key has the same place here as its group has in `groups`.
+    // Each key has the same place here as its group has in `groups`. The hash of `Map` has no seed, so chosen
+    // values could make this slow. `std.SecureMap` needs `std.sys.Random`, and the engine takes only `Disk` from its caller.
     let places: Map<Vec<u8>, ()> = Map.new()
     let source = Source {}
     while source.next(plan, mut p)? {
