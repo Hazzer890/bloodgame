@@ -4,6 +4,9 @@
 /// evaluate, and [[Expr.eval]] only reads positions. An aggregate gets a position too, after the
 /// columns: whoever computes the [[Scope.aggregates]] appends their results to the row.
 ///
+/// Binding also refuses text where a number belongs, and the reverse. Columns hold only their own type, so
+/// after that a stored value can cause no failure but `Overflow`.
+///
 /// Truth has three values, as in SQL. A comparison gives `Int(1)`, `Int(0)` or `Null`. Used as a
 /// condition, any number but zero is true. Text is never taken for a number.
 namespace engine.eval
@@ -31,6 +34,7 @@ pub struct Aggregate {
 pub struct ScopeColumn {
     pub table: str
     pub name: str
+    pub kind: engine.value.ColumnType
 }
 
 /// The names an expression may use.
@@ -41,15 +45,76 @@ pub struct Scope {
     pub aggregates: Option<Vec<Aggregate>> = .None
 }
 
-/// Resolves the names in `e`. After a failure `aggregates` may be incomplete.
+/// Resolves the names in `e` and checks its types. `Null` fits everywhere. After a failure `aggregates`
+/// may be incomplete.
 pub fn Scope.bind(mut s: Scope, e: engine.ast.Expr) -> Expr fails { engine.exec.ExecError } {
+    let bound = s.resolve(e)?
+    let _ = s.sample(bound)?
+    bound
+}
+
+/// [[Scope.bind]] for an expression that is used as a condition, so it cannot be text.
+pub fn Scope.bind_condition(mut s: Scope, e: engine.ast.Expr) -> Expr fails { engine.exec.ExecError } {
+    let bound = s.resolve(e)?
+    let _ = truth(s.sample(bound)?)?
+    bound
+}
+
+priv fn Scope.resolve(mut s: Scope, e: engine.ast.Expr) -> Expr fails { engine.exec.ExecError } {
     match e {
         .Literal(v) => .Literal(v.clone())
         .Column { table, name } => .Slot(s.find(table, name)?)
-        .Unary { op, e: operand } => .Unary { op, e: Box.new(s.bind(operand.view())?) }
-        .Binary { op, l, r } => .Binary { op, l: Box.new(s.bind(l.view())?), r: Box.new(s.bind(r.view())?) }
-        .IsNull { e: operand, negated } => .IsNull { e: Box.new(s.bind(operand.view())?), negated }
-        .Aggregate { f, arg } => s.bind_aggregate(f, arg)?
+        .Unary { op, e: operand } => .Unary { op, e: Box.new(s.resolve(operand.view())?) }
+        .Binary { op, l, r } => .Binary { op, l: Box.new(s.resolve(l.view())?), r: Box.new(s.resolve(r.view())?) }
+        .IsNull { e: operand, negated } => .IsNull { e: Box.new(s.resolve(operand.view())?), negated }
+        .Aggregate { f, arg } => s.resolve_aggregate(f, arg)?
+    }
+}
+
+/// A value of the type that `e` gives: 1, 1.0 or `''`, or `Null` if `e` is never anything else. Running
+/// the operators on samples refuses wrong types just as [[Expr.eval]] would, but on both sides of an `AND`
+/// or `OR`. Ones cannot overflow.
+priv fn Scope.sample(s: Scope, e: Expr) -> engine.value.Value fails { engine.exec.ExecError } {
+    let result: engine.value.Value = match e {
+        .Literal(v) => v.clone()
+        .Slot(i) => return s.sample_slot(i)?
+        .Unary { op: .Neg, e: operand } => negate(s.sample(operand.view())?)?
+        .Unary { op: .Not, e: operand } => truth_value(truth(s.sample(operand.view())?)?)
+        .IsNull { e: operand, .. } => {
+            let _ = s.sample(operand.view())?
+            .Int(1)
+        }
+        .Binary { op, l, r } => {
+            let found = combine(op, s.sample(l.view())?, s.sample(r.view())?)?
+            // One `Null` side does not make every result `Null` here.
+            if op is .And | .Or { .Int(1) } else { found }
+        }
+    }
+    match result {
+        .Null => .Null
+        .Int(_) => .Int(1)
+        .Real(_) => .Real(1.0)
+        .Text(_) => .Text("")
+    }
+}
+
+/// [[Scope.sample]] for a column, or for an aggregate, whose slots come after the columns.
+priv fn Scope.sample_slot(s: Scope, i: u64) -> engine.value.Value fails { engine.exec.ExecError } {
+    if i < s.columns.len() {
+        return match s.columns[i].kind {
+            .Integer => .Int(1)
+            .Real => .Real(1.0)
+            .Text => .Text("")
+        }
+    }
+    let .Some(aggregates) = s.aggregates else { return .Null }
+    let .Some(arg) = aggregates[i - s.columns.len()].arg else { return .Int(1) }
+    let one = s.sample(arg)?
+    match aggregates[i - s.columns.len()].f {
+        .Count => .Int(1)
+        .Sum => combine(.Mul, .Int(1), one)?
+        .Avg => combine(.Mul, .Real(1.0), one)?
+        .Min | .Max => one
     }
 }
 
@@ -64,12 +129,12 @@ priv fn Scope.find(s: Scope, table: Option<str>, name: str) -> u64 fails { engin
     if found.is_empty() { fail .NoSuchColumn(written) } else { fail .AmbiguousColumn(written) }
 }
 
-priv fn Scope.bind_aggregate(mut s: Scope, f: engine.ast.AggregateFn, arg: Option<Box<engine.ast.Expr>>) -> Expr fails { engine.exec.ExecError } {
-    // Taken while `arg` is bound, so that an aggregate inside it is refused.
+priv fn Scope.resolve_aggregate(mut s: Scope, f: engine.ast.AggregateFn, arg: Option<Box<engine.ast.Expr>>) -> Expr fails { engine.exec.ExecError } {
+    // Taken while `arg` is resolved, so that an aggregate inside it is refused.
     let .Some(aggregates) = s.aggregates.take() else {
         fail .Misuse("an aggregate can only be in the SELECT list or ORDER BY, and not inside another")
     }
-    let bound: Option<Expr> = if arg is .Some(e) { .Some(s.bind(e.view())?) } else { .None }
+    let bound: Option<Expr> = if arg is .Some(e) { .Some(s.resolve(e.view())?) } else { .None }
     aggregates.push(Aggregate { f, arg: bound })
     let slot = s.columns.len() + aggregates.len() - 1
     s.aggregates = .Some(move aggregates)
@@ -278,6 +343,8 @@ priv fn push_sql(mut out: str, e: engine.ast.Expr) {
 /// Writes `e` where the grammar wants something that binds at least as tightly as `level`.
 priv fn push_operand(mut out: str, e: engine.ast.Expr, level: u64) {
     let own = match e {
+        // Two minus signs in a row would begin a comment.
+        .Literal(.Int(i)) if i < 0 => NEG_LEVEL
         .Literal(_) | .Column { .. } | .Aggregate { .. } => ATOM_LEVEL
         .Unary { op, .. } => if op == .Not { engine.ast.NOT } else { NEG_LEVEL }
         .Binary { op, .. } => operator(op).1

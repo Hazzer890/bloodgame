@@ -146,9 +146,9 @@ test "a pattern with many wildcards ends quickly" {
 
 test "columns are found by name" {
     let scope = Scope { columns: [
-        ScopeColumn { table: "c", name: "id" }
-        ScopeColumn { table: "o", name: "Id" }
-        ScopeColumn { table: "o", name: "total" }
+        ScopeColumn { table: "c", name: "id", kind: .Integer }
+        ScopeColumn { table: "o", name: "Id", kind: .Integer }
+        ScopeColumn { table: "o", name: "total", kind: .Real }
     ] }
     for (sql, slot) in [("c.id", 0u64), ("O.ID", 1), ("total", 2), ("o.Total", 2)] {
         assert scope.bind(parsed(sql))? == .Slot(slot)
@@ -161,8 +161,30 @@ test "columns are found by name" {
     assert scope.bind(parsed("c.id + total"))?.eval([.Int(2), .Null, .Int(5)])? == .Int(7)
 }
 
+test "types are checked without a row" {
+    let scope = Scope {
+        columns: [
+            ScopeColumn { table: "t", name: "i", kind: .Integer }
+            ScopeColumn { table: "t", name: "r", kind: .Real }
+            ScopeColumn { table: "t", name: "s", kind: .Text }
+        ]
+        aggregates: .Some([])
+    }
+    for sql in [
+        "s = 1", "i < 'a'", "r >= s", "s + 1", "i * s", "-s", "NOT s", "s AND 1", "0 AND s", "1 OR s", "s LIKE 1", "i LIKE s", "(s + 1) IS NULL"
+        "(i = 1) LIKE 'a'", "(i AND NULL) LIKE 'a'", "(i / 0) = s", "SUM(s)", "AVG(s)", "COUNT(-s)", "MIN(s) + 1", "MAX(i) = 'a'", "COUNT(s) LIKE 'a'"
+    ] { assert (try scope.bind(parsed(sql))) is .Err(engine.exec.ExecError.Misuse(_)) }
+    for sql in [
+        "i = r", "s = 'a'", "s < NULL", "s + NULL", "-(NULL)", "NULL LIKE s", "NULL AND i", "(i - i) / (r - r)", "i + 9223372036854775807 + 1"
+        "s IS NULL AND i", "(NULL + 1) = s", "MIN(s) = 'a'", "SUM(i) + AVG(r) + COUNT(s)", "MAX(s) LIKE 'a'", "SUM(NULL)"
+    ] { let _ = scope.bind(parsed(sql))? }
+    let _ = scope.bind(parsed("s"))?
+    assert (try scope.bind_condition(parsed("s"))) is .Err(engine.exec.ExecError.Misuse("a condition needs a number, not text"))
+    let _ = scope.bind_condition(parsed("NULL"))?
+}
+
 test "aggregates are collected where they are allowed" {
-    let scope = Scope { columns: [ScopeColumn { table: "t", name: "a" }] }
+    let scope = Scope { columns: [ScopeColumn { table: "t", name: "a", kind: .Integer }] }
     assert (try scope.bind(parsed("SUM(a)"))) is .Err(engine.exec.ExecError.Misuse(_))
     scope.aggregates = .Some([])
     assert scope.bind(parsed("SUM(a) + COUNT(*)"))? == .Binary { op: .Add, l: Box.new(.Slot(1)), r: Box.new(.Slot(2)) }
@@ -172,12 +194,15 @@ test "aggregates are collected where they are allowed" {
 
 test "to_sql writes an expression as it could have been typed" {
     for sql in [
-        "a", "t.a", "a + 1", "COUNT(*)", "SUM(a * 2)", "a + b * 2", "(a + b) * 2", "a - (b - c)", "a - b - c", "-a", "-(a + b)", "-(-a)"
+        "a", "t.a", "a + 1", "COUNT(*)", "SUM(a * 2)", "a + b * 2", "(a + b) * 2", "a - (b - c)", "a - b - c", "-a", "-(a + b)", "-(-a)", "-(-5)", "a - -5", "-5 IS NULL"
         "NOT a = 1 AND b", "NOT (a OR b)", "a = (NOT b)", "a IS NULL", "(a OR b) IS NOT NULL", "a = b < c", "(a = b) < c", "'it''s' LIKE b"
         "1.5", "-2", "NULL", "a <> b OR a >= b OR a <= b OR a > b", "a / b"
     ] { assert to_sql(parsed(sql)) == sql }
     assert to_sql(parsed("( (a)+1 )")) == "a + 1"
     assert to_sql(parsed("count( * )")) == "COUNT(*)"
+    // Two minus signs in a row would begin a comment.
+    assert to_sql(parsed("- -5")) == "-(-5)"
+    assert to_sql(parsed("- - 2.5")) == "-(-2.5)"
     assert to_sql(parsed("a not like b")) == "NOT a LIKE b"
 }
 

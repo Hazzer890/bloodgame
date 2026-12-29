@@ -4,6 +4,15 @@
 /// Every row has one layout. The columns of the tables come first, in the order the query names the
 /// tables, and in a grouped query the results of the aggregates follow. The slots of all expressions
 /// in a plan are positions in that row.
+///
+/// A query that succeeds both with and without an index gives the same rows. Only what the query leaves open
+/// can differ: the order of the rows, which of them a `LIMIT` takes from that order, and how a sum of reals
+/// is rounded. Wrong names and types are refused either way, since [[build]] finds them before any row is
+/// read.
+///
+/// `Overflow` is the exception, because it depends on the values, and an index changes which rows are read
+/// and in what order. A search may skip the row that a scan would overflow on, and an integer `SUM` near the
+/// limit may overflow in one order and not in another. SQLite behaves the same way.
 namespace engine.plan
 
 /// A `SELECT`, checked against the schema and ready to run. The fields are in the order they apply.
@@ -76,11 +85,11 @@ pub fn build(c: engine.catalog.Catalog, s: engine.ast.Select) -> Plan fails { en
     if s.from is .Some(first) { steps.push(add_table(mut scope, c, first)?) }
     for join in s.joins {
         let step = add_table(mut scope, c, join.table)?
-        step.on = split_terms(scope.bind(join.on)?)
+        step.on = split_terms(scope.bind_condition(join.on)?)
         step.search = step.find_search(step.on, [.Eq])
         steps.push(move step)
     }
-    let filter = if s.filter is .Some(e) { split_terms(scope.bind(e)?) } else { [] }
+    let filter = if s.filter is .Some(e) { split_terms(scope.bind_condition(e)?) } else { [] }
     if !steps.is_empty() { steps[0].search = steps[0].find_search(filter, [.Eq, .Lt, .Le, .Gt, .Ge]) }
 
     let keys: Vec<engine.eval.Expr> = []
@@ -126,7 +135,7 @@ pub fn build(c: engine.catalog.Catalog, s: engine.ast.Select) -> Plan fails { en
 /// Tables are in the order the query names them, and each is read once for every row of those above
 /// it. Names are written as in the schema, never as aliases, and `?` stands for the value searched for.
 /// If the constant is on the left, the comparison is turned around: `3 < a` gives `a > ?`. While the
-/// query runs, a search falls back to a scan if its value cannot be computed or compared with the column.
+/// query runs, a search falls back to a scan if computing its value overflows.
 ///
 /// `FILTER` is there if `WHERE` has a term that the search of the first table does not cover, `GROUP`
 /// if there is a `GROUP BY` or an aggregate, `SORT` if there is an `ORDER BY`, and `LIMIT` if a limit or
@@ -160,14 +169,14 @@ priv fn add_table(mut scope: engine.eval.Scope, c: engine.catalog.Catalog, t: en
     let table = c.require_table(t.name) catch { e => fail .Schema(e) }
     let start = scope.columns.len()
     let called = if t.alias is .Some(alias) { alias.clone() } else { t.name.clone() }
-    for column in table.columns { scope.columns.push(engine.eval.ScopeColumn { table: called.clone(), name: column.name.clone() }) }
+    for column in table.columns { scope.columns.push(engine.eval.ScopeColumn { table: called.clone(), name: column.name.clone(), kind: column.kind }) }
     Step { table: table.to_owned(), start, on: [] }
 }
 
 /// Takes the `AND`s at the top of `e` apart. All terms hold for exactly the rows that `e` does.
 priv fn split_terms(move e: engine.eval.Expr) -> Vec<engine.eval.Expr> {
     let terms = []
-    // A loop, since `AND`s can be nested a thousand deep.
+    // A loop, since `AND`s can be nested deeply.
     let pending: Vec<engine.eval.Expr> = [e]
     while (try pending.pop()) is .Ok(next) {
         match move next {

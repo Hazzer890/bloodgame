@@ -74,11 +74,6 @@ priv fn rows(c: engine.catalog.Catalog, mut p: engine.pager.Pager, sql: str) -> 
     std.text.join(lines, " / ")
 }
 
-/// The rows of `SELECT sql`, or how it fails.
-priv fn outcome(c: engine.catalog.Catalog, mut p: engine.pager.Pager, sql: str) -> str needs { engine.disk.Disk } {
-    rows(c, mut p, sql) catch { e => "$e" }
-}
-
 priv fn assert_rows(c: engine.catalog.Catalog, mut p: engine.pager.Pager, cases: [(str, str)]) needs { engine.disk.Disk, std.test.Asserts } fails { ExecError } {
     for (sql, want) in cases { std.test.assert_eq(sql, rows(c, mut p, sql)?, want) }
 }
@@ -300,21 +295,22 @@ test "every search finds what a scan does" {
             (0, 0, 0.0, 'a'), (1, 2, 2.0, 'a'), (2, 2, 2.5, 'ab'), (3, 2, 2.5, 'B'), (4, 5, 5.0, 'é'), (5, NULL, NULL, NULL),
             (8, 9007199254740993, 9007199254740992.0, 'zz'), (9223372036854775807, 9223372036854775807, 1e300, 'zz')
             """)?
-        let constants = [
+        let numbers: Vec<str> = [
             "NULL", "-9223372036854775808", "-4", "-3", "-1", "0", "1", "2", "3", "5", "8", "100", "9007199254740992", "9007199254740993"
             "9223372036854775807", "-1e301", "-9223372036854775808.0", "-3.5", "-2.5", "0.0", "2.0", "2.5", "4.999", "9007199254740992.0"
-            "9223372036854775808.0", "1e301", "''", "'a'", "'aa'", "'b'", "'zz'", "'zzz'"
+            "9223372036854775808.0", "1e301"
         ]
+        let texts: Vec<str> = ["NULL", "''", "'a'", "'aa'", "'b'", "'zz'", "'zzz'"]
         let columns = ["i", "r", "s"]
         for column in columns { c.create_index(mut p, "t_$column", "t", column)? }
         // `NOT NOT` leaves the truth of a term alone, but hides it from the planner.
-        for column in ["id", "i", "r", "s"] {
+        for (column, constants) in [("id", numbers.clone()), ("i", numbers.clone()), ("r", numbers), ("s", texts)] {
             for op in ["=", "<", "<=", ">", ">="] {
                 for constant in constants {
                     for term in ["$column $op $constant", "$constant $op $column"] {
                         let sql = "id FROM t WHERE $term ORDER BY id"
                         assert first_step(c, sql)?.starts_with("SEARCH t USING ")
-                        std.test.assert_eq(term, outcome(c, mut p, sql), outcome(c, mut p, "id FROM t WHERE NOT NOT ($term) ORDER BY id"))
+                        std.test.assert_eq(term, rows(c, mut p, sql)?, rows(c, mut p, "id FROM t WHERE NOT NOT ($term) ORDER BY id")?)
                     }
                 }
             }
@@ -379,10 +375,58 @@ test "comparing text with a number fails with or without an index" {
             }
             assert (try run(c, mut p, "o.id FROM customers c JOIN orders o ON o.customer = c.name")) is .Err(ExecError.Misuse(_))
             assert (try run(c, mut p, "o.id FROM customers c JOIN orders o ON c.id = o.item")) is .Err(ExecError.Misuse(_))
-            // Terms before it may still refuse every row, and `NULL` compares with anything.
-            assert rows(c, mut p, "id FROM orders WHERE id > 99 AND customer = 'a'")? == ""
-            assert rows(c, mut p, "id FROM orders WHERE customer IS NULL AND customer = 'a'")? == ""
+            // `NULL` compares with anything.
+            assert rows(c, mut p, "id FROM orders WHERE customer = NULL OR item < NULL OR id = 1")? == "1"
         }
+    }
+}
+
+test "wrong types fail before any row is read" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = open_shop()?
+        c.create_table(mut p, "empty", [
+            engine.catalog.Column { name: "a", kind: .Integer }
+            engine.catalog.Column { name: "s", kind: .Text }
+        ])?
+        let queries = [
+            // The search would find no rows, so nothing would reach the other term.
+            "id FROM orders WHERE item = 5 AND customer = 99"
+            "c.id FROM customers c JOIN orders o ON o.item = c.id WHERE c.id = 99"
+            "id FROM orders WHERE 0 AND item = 5"
+            "a FROM empty WHERE s = 5"
+            "a FROM empty WHERE s"
+            "s + 1 FROM empty"
+            "a FROM empty ORDER BY -s"
+            "a FROM empty GROUP BY a, s / 2"
+            "SUM(s) FROM empty"
+            "COUNT(s * 2) FROM empty"
+            "COUNT(*) FROM empty GROUP BY a ORDER BY MAX(s) + 1"
+        ]
+        for with_index in [false, true] {
+            if with_index { c.create_index(mut p, "orders_customer", "orders", "customer")? }
+            for sql in queries {
+                assert (try run(c, mut p, sql)) is .Err(ExecError.Misuse(_))
+                assert (try engine.plan.explain(c, parsed(sql))) is .Err(ExecError.Misuse(_))
+            }
+        }
+    }
+}
+
+test "an index may skip a row that would overflow" {
+    provide { engine.disk.Disk.Memory } {
+        let (p, c) = open_shop()?
+        c.create_table(mut p, "b", [
+            engine.catalog.Column { name: "id", kind: .Integer, primary_key: true }
+            engine.catalog.Column { name: "i", kind: .Integer }
+            engine.catalog.Column { name: "v", kind: .Integer }
+        ])?
+        insert(c, mut p, "b", "(1, 5, 9223372036854775807), (2, 7, 1)")?
+        // Overflow depends on the values, so it takes reading row 1 to notice. A scan does, and a search
+        // for another row does not.
+        let sql = "id FROM b WHERE v + 1 > 0 AND i = 6"
+        assert (try run(c, mut p, sql)) is .Err(ExecError.Overflow)
+        c.create_index(mut p, "b_i", "b", "i")?
+        assert rows(c, mut p, sql)? == ""
     }
 }
 
@@ -404,7 +448,6 @@ test "a search key that cannot be computed is left to the filter" {
             ("a.id, b.id FROM a JOIN b ON a.v < 100 AND b.id = a.v + 1", "1|2")
             ("id FROM b WHERE 0 AND i = 9223372036854775807 + 1", "")
             ("id FROM b WHERE 0 AND id = 9223372036854775807 + 1", "")
-            ("id FROM b WHERE 0 AND i > -('a')", "")
         ]
         assert_rows(c, mut p, cases)?
         c.create_index(mut p, "b_i", "b", "i")?
