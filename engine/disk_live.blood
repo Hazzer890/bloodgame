@@ -1,0 +1,93 @@
+/// [[Disk.Live]], the one file of the engine that names the host.
+namespace engine.disk
+
+priv linear struct HostFile {
+    priv fd: std.os.Fd
+    priv path: str
+}
+
+/// `Disk` on the host file system. Files still open when the layer ends are closed with it.
+pub layer Disk.Live: Disk needs { std.sys.Fs } {
+    /// Indexed by `File.id`. A closed slot is `.None`, and ids are never reused.
+    let files: Shared<Mutex<Vec<Option<HostFile>>>> = Shared.new_mutex(Vec.new_linear<Option<HostFile>>())
+    defer close_all(move files)
+
+    fn open(path: str, create: bool) -> File fails { Error } {
+        let host = open_host(path, create)?
+        Shared.with_mutex(files) { mut open =>
+            open.push_linear(.Some(move host))
+            File { id: open.len_linear() - 1 }
+        }
+    }
+    fn read_at(file: File, offset: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { Error } {
+        Shared.with_mutex(files) { mut open =>
+            let host = opened(open[file.id])?
+            std.sys.Fs.read_at(host.fd, offset, len, mut into) catch { e => fail disk_error(e, host.path) }
+        }
+    }
+    fn write_at(file: File, offset: u64, data: [u8]) fails { Error } {
+        Shared.with_mutex(files) { mut open =>
+            let host = opened(open[file.id])?
+            let _ = std.sys.Fs.write_at(host.fd, offset, data) catch { e => fail disk_error(e, host.path) }
+        }
+    }
+    fn sync(file: File) fails { Error } {
+        Shared.with_mutex(files) { mut open =>
+            let host = opened(open[file.id])?
+            std.sys.Fs.sync(host.fd, .Stable) catch { e => fail disk_error(e, host.path) }
+        }
+    }
+    fn size(file: File) -> u64 fails { Error } {
+        Shared.with_mutex(files) { mut open =>
+            let host = opened(open[file.id])?
+            std.sys.Fs.size(host.fd) catch { e => fail disk_error(e, host.path) }
+        }
+    }
+    fn truncate(file: File, len: u64) fails { Error } {
+        Shared.with_mutex(files) { mut open =>
+            let host = opened(open[file.id])?
+            std.sys.Fs.truncate(host.fd, len) catch { e => fail disk_error(e, host.path) }
+        }
+    }
+    fn close(file: File) {
+        Shared.with_mutex(files) { mut open => close_host(std.mem.replace(mut open[file.id], .None)) }
+    }
+}
+
+priv fn open_host(path: str, create: bool) -> HostFile needs { std.sys.Fs } fails { Error } {
+    try {
+        let fd = std.sys.Fs.open(path, if create { .ReadWriteCreate } else { .ReadWrite })?
+        errdefer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        if create {
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent_in(std.path.host_flavor(), path) ?? ""))?
+        }
+        HostFile { fd: move fd, path: path.clone() }
+    } catch {
+        e => fail disk_error(e, path)
+    }
+}
+
+priv fn close_host(move slot: Option<HostFile>) needs { std.sys.Fs } {
+    match move slot {
+        .Some(host) => {
+            let HostFile { fd, .. } = move host
+            std.sys.Fs.close_quiet(move fd)
+        }
+        .None => {}
+    }
+}
+
+priv fn close_all(move files: Shared<Mutex<Vec<Option<HostFile>>>>) needs { std.sys.Fs } {
+    Shared.release_mutex_with(move files) { move open =>
+        Vec.drain_with(move open) { move slot => close_host(move slot) }
+    }
+}
+
+priv fn disk_error(e: std.sys.IoError, path: str) -> Error {
+    match e.kind {
+        .NotFound => .NotFound(path.clone())
+        .WouldBlock => .Locked(path.clone())
+        _ => .Io { path: path.clone(), detail: e.kind.message() }
+    }
+}

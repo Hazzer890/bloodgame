@@ -1,6 +1,7 @@
 Package {
     name: "engine"
     version: "0.1.0"
+    // The engine may provide no host layer, so it reaches only what its caller hands it.
     caps: []
     test_caps: [.Env, .Fs]
     deps: [Dep { name: "cache", source: .Blood }]
